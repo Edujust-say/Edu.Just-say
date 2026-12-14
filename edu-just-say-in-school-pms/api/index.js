@@ -763,7 +763,7 @@ module.exports = async function handler(req, res) {
         }
         if (method === 'POST') {
           const body = await readBody(req);
-          await sb.from('teacher_attendance').upsert({ school_id: sid, user_id: user.id, att_date: body.att_date || attDate, status: body.status || 'Present', note: body.note || '' }, { onConflict: 'school_id,user_id,att_date' });
+          await sb.from('teacher_attendance').upsert({ school_id: sid, user_id: user.id, att_date: body.att_date || attDate, status: body.status || 'Present', note: body.note || '', marked_at: new Date().toISOString() }, { onConflict: 'school_id,user_id,att_date' });
           return sendJson(res, 201, { ok: true });
         }
       }
