@@ -224,12 +224,13 @@ window.renderTeacherAttendance = async function (selectedClassId = null, selecte
   window._lastAttData = classAtt;
 
   const myStatus = teacherAtt.today ? teacherAtt.today.status : 'Not Marked';
+  const myTime = teacherAtt.today && teacherAtt.today.marked_at ? formatMarkingTime(teacherAtt.today.marked_at) : '';
   document.getElementById('page-body').innerHTML = `
     <div id="live-flow-slot"></div>
     <div class="card">
       <div class="card-header">
         <h3>My Teacher Self-Attendance (${esc(today)})</h3>
-        <span class="badge ${myStatus === 'Present' ? 'badge-green' : 'badge-amber'}">Today: ${esc(myStatus)}</span>
+        <span class="badge ${myStatus === 'Present' ? 'badge-green' : 'badge-amber'}">Today: ${esc(myStatus)}${myTime ? ` • ${esc(myTime)}` : ''}</span>
       </div>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
         <select id="my-att-status" style="width:auto;">
@@ -989,6 +990,7 @@ window.renderPrincipalReports = async function (selectedDate = null) {
                 <td>
                   ${badgeForStatus(t.today_status === 'Present' ? 'Good' : (t.today_status === 'Not Marked' ? 'Pending' : 'Fair'))}
                   <div style="font-weight:700;margin-top:2px;">${esc(t.today_status)}</div>
+                  ${t.marked_at ? `<div class="muted" style="font-size:0.78rem;">Time: <strong>${esc(formatMarkingTime(t.marked_at))}</strong></div>` : ''}
                   ${t.today_note ? `<div class="muted">${esc(t.today_note)}</div>` : ''}
                 </td>
                 <td>
@@ -1056,16 +1058,24 @@ window.renderPrincipalReports = async function (selectedDate = null) {
   loadLiveFlowBanner();
 };
 
+window.formatMarkingTime = function (ts) {
+  if (!ts) return '';
+  const iso = ts.includes('T') ? ts : ts.replace(' ', 'T') + 'Z';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(ts);
+  return d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
+};
+
 window.exportPrincipalTeachersExcel = function () {
   const d = window._lastPrincipalReport;
   if (!d) return;
   const rows = (d.teachers || []).map(t => [
     d.date, t.full_name, t.username, t.role, t.assigned_class_label, t.subject_specialty || '',
-    t.qualification || '', t.phone || '', t.today_status, t.today_note || '',
+    t.qualification || '', t.phone || '', t.today_status, formatMarkingTime(t.marked_at), t.today_note || '',
     t.present_days, t.half_days, t.leave_days, t.performance_score, t.grade
   ]);
   downloadCSV(`principal_teacher_report_${d.date}.csv`,
-    ['Date', 'Teacher Name', 'Username', 'Role', 'Assigned Class', 'Subject', 'Qualification', 'Phone', 'Today Status', 'Note', 'Total Present Days', 'Half Days', 'Leaves', 'Perf Score %', 'Grade'], rows);
+    ['Date', 'Teacher Name', 'Username', 'Role', 'Assigned Class', 'Subject', 'Qualification', 'Phone', 'Today Status', 'Marked Time', 'Note', 'Total Present Days', 'Half Days', 'Leaves', 'Perf Score %', 'Grade'], rows);
 };
 
 window.exportPrincipalClassAttExcel = function () {
