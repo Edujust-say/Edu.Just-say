@@ -702,21 +702,38 @@ module.exports = async function handler(req, res) {
         const fname = String(body.full_name || '').trim();
         if (!fname) return sendJson(res, 400, { error: 'Student full name is required.' });
         let adm = String(body.admission_no || '').trim().toUpperCase();
-        if (!adm) {
+        let receiptNo = String(body.receipt_no || '').trim().toUpperCase();
+        if (!adm || !receiptNo) {
           const { count } = await sb.from('students').select('*', { count: 'exact', head: true }).eq('school_id', sid);
           const prefix = String(user.school_code || 'STU').split('-')[1] || 'STU';
-          adm = `${prefix}-${new Date().getFullYear()}-${String(101 + Number(count || 0))}`;
+          if (!adm) adm = `${prefix}-${new Date().getFullYear()}-${String(101 + Number(count || 0))}`;
+          if (!receiptNo) receiptNo = `RCPT-${new Date().getFullYear()}-${String(1001 + Number(count || 0))}`;
         }
+        const admFee = Number(body.admission_fee || 0) || 0;
+        const tuiFee = Number(body.tuition_fee || 0) || 0;
+        const othFee = Number(body.other_fee || 0) || 0;
+        const discAmt = Number(body.discount_amount || 0) || 0;
+        const netCalc = Math.max(0, admFee + tuiFee + othFee - discAmt);
+        const totalPaid = body.total_paid !== undefined && body.total_paid !== '' ? (Number(body.total_paid) || 0) : netCalc;
         const { data: created, error } = await sb.from('students').insert({
           ...body,
           admission_no: adm,
           full_name: fname,
           class_name: body.class_name || 'Admission Pool',
           section: body.section || 'A',
+          admission_fee: admFee,
+          tuition_fee: tuiFee,
+          other_fee: othFee,
+          discount_amount: discAmt,
+          total_paid: totalPaid,
+          payment_mode: String(body.payment_mode || 'Cash'),
+          receipt_no: receiptNo,
+          payment_date: new Date().toISOString(),
+          fee_notes: String(body.fee_notes || ''),
           school_id: sid
         }).select().single();
         if (error) return sendJson(res, 400, { error: error.message });
-        return sendJson(res, 201, { ok: true, student: created, admission_no: adm });
+        return sendJson(res, 201, { ok: true, student: created, admission_no: adm, receipt_no: receiptNo });
       }
       const enrollMatch = path.match(/^\/api\/school\/classes\/(\d+)\/enroll-by-id$/);
       if (method === 'POST' && enrollMatch) {
