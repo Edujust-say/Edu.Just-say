@@ -795,6 +795,85 @@ module.exports = async function handler(req, res) {
         return sendJson(res, 200, { teacher_profiles: profiles });
       }
 
+      // Principal Attendance & Full Teacher Reports
+      if (method === 'GET' && path === '/api/school/principal-reports') {
+        if (!['school_admin', 'property_head'].includes(user.role)) return sendJson(res, 403, { error: 'Forbidden' });
+        const attDate = query.date || new Date().toISOString().slice(0, 10);
+        const [{ data: users }, { data: tAtt }, { data: classes }, { data: students }, { data: sAtt }, { data: marks }] = await Promise.all([
+          sb.from('users').select('id, username, full_name, email, phone, role, assigned_class_id, subject_specialty, qualification, experience_years, is_active').eq('school_id', sid).in('role', ['class_teacher', 'subject_teacher']).order('id'),
+          sb.from('teacher_attendance').select('*').eq('school_id', sid).order('att_date', { ascending: false }),
+          sb.from('school_classes').select('*').eq('school_id', sid).order('class_name').order('section'),
+          sb.from('students').select('id, full_name, roll_number, class_name, section, father_phone, status').eq('school_id', sid).eq('status', 'Active'),
+          sb.from('student_attendance').select('*').eq('school_id', sid).eq('att_date', attDate),
+          sb.from('student_marks').select('student_id, marks_obtained, max_marks').eq('school_id', sid)
+        ]);
+
+        const clsById = Object.fromEntries((classes || []).map(c => [c.id, c]));
+        const teachers = (users || []).map(t => {
+          const allAtt = (tAtt || []).filter(a => a.user_id === t.id);
+          const todayRec = allAtt.find(a => String(a.att_date) === attDate);
+          const cls = t.assigned_class_id ? clsById[t.assigned_class_id] : null;
+          let perfScore = 0;
+          if (cls) {
+            const clsSts = (students || []).filter(s => s.class_name === cls.class_name && s.section === cls.section);
+            const pcts = clsSts.map(s => {
+              const sm = (marks || []).filter(m => m.student_id === s.id);
+              const max = sm.reduce((a, b) => a + Number(b.max_marks || 0), 0);
+              return max > 0 ? (sm.reduce((a, b) => a + Number(b.marks_obtained || 0), 0) / max) * 100 : 0;
+            });
+            perfScore = pcts.length ? Number((pcts.reduce((a, b) => a + b, 0) / pcts.length).toFixed(2)) : 0;
+          }
+          return {
+            ...t,
+            assigned_class_label: cls ? `${cls.class_name} - ${cls.section}` : 'All / Subject-Wise',
+            today_status: todayRec ? todayRec.status : 'Not Marked',
+            today_note: todayRec ? todayRec.note : '',
+            marked_at: todayRec ? todayRec.marked_at : '',
+            present_days: allAtt.filter(a => a.status === 'Present').length,
+            half_days: allAtt.filter(a => a.status === 'Half-Day').length,
+            leave_days: allAtt.filter(a => a.status === 'On Leave').length,
+            performance_score: perfScore,
+            grade: perfScore > 0 ? gradeForPct(perfScore) : '-'
+          };
+        });
+
+        const sAttMap = Object.fromEntries((sAtt || []).map(a => [a.student_id, a]));
+        const class_attendance = (classes || []).map(c => {
+          const sts = (students || []).filter(s => s.class_name === c.class_name && s.section === c.section);
+          let present = 0, absent = 0, late = 0, unmarked = 0;
+          const absentees = [];
+          sts.forEach(s => {
+            const rec = sAttMap[s.id];
+            if (!rec) { unmarked += 1; }
+            else if (rec.status === 'Present') { present += 1; }
+            else if (rec.status === 'Absent') {
+              absent += 1;
+              absentees.push({ full_name: s.full_name, roll_number: s.roll_number, status: 'Absent', absent_note: rec.absent_note || '', father_phone: s.father_phone || '' });
+            } else if (rec.status === 'Late') {
+              late += 1;
+              absentees.push({ full_name: s.full_name, roll_number: s.roll_number, status: 'Late', absent_note: rec.absent_note || '', father_phone: s.father_phone || '' });
+            }
+          });
+          const total = sts.length;
+          const pct = total > 0 ? Number((((present + late) / total) * 100).toFixed(1)) : 0;
+          return {
+            class_id: c.id,
+            class_name: c.class_name,
+            section: c.section,
+            class_teacher_name: c.class_teacher_name || 'Unassigned',
+            total_students: total,
+            present_count: present,
+            absent_count: absent,
+            late_count: late,
+            unmarked_count: unmarked,
+            attendance_pct: pct,
+            absentees
+          };
+        });
+
+        return sendJson(res, 200, { date: attDate, teachers, class_attendance });
+      }
+
       // Subject Reports
       if (path === '/api/school/subject-reports') {
         if (method === 'GET') {
