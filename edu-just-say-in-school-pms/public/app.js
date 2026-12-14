@@ -466,7 +466,9 @@ function setHeader(title, subtitle) {
 // ==================== SUPER ADMIN VIEWS ====================
 async function renderAdminOverview() {
   setHeader('Platform Overview', 'edu.just-say.in School Property Management across Kanpur & nearby UP');
-  const data = await api('/api/admin/overview');
+  const [data, plansRes] = await Promise.all([api('/api/admin/overview'), api('/api/admin/plans')]);
+  const plans = plansRes.plans || [];
+  window._adminPlansCache = plans;
   document.getElementById('page-body').innerHTML = `
     <div id="live-flow-slot"></div>
     <div id="live-top3-corner-slot"></div>
@@ -518,14 +520,38 @@ async function renderAdminOverview() {
         </div>
       </div>
     </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3>Subscription Plans &amp; Costing (Visible to Schools)</h3>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Plan Name</th><th>Total Cost (&#8377;)</th><th>Billing Cycle</th><th>Limits</th><th>Included Features</th><th>Action</th></tr></thead>
+          <tbody>
+            ${plans.map(p => `
+              <tr>
+                <td><strong>${esc(p.plan_name)}</strong></td>
+                <td><strong>&#8377;${Number(p.price_inr || 0).toLocaleString('en-IN')}</strong></td>
+                <td>${esc(p.billing_cycle)}</td>
+                <td>${esc(p.max_branches)} branch(es) • ${esc(p.max_students)} students</td>
+                <td class="muted">${esc(p.description)}</td>
+                <td><button class="btn btn-secondary btn-sm" onclick="openEditPlanModal(${p.id})">Edit Cost</button></td>
+              </tr>
+            `).join('') || '<tr><td colspan="6" class="muted">No plans configured.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
   `;
   loadLiveFlowBanner();
   mountLiveTop3CornerWidget();
 }
 
 async function renderAdminSchools() {
-  setHeader('Schools & School IDs', 'Create school accounts, issue login credentials, or suspend access');
+  setHeader('Schools & School IDs', 'Create school accounts, issue login credentials, set plan pricing, or suspend access');
   const { schools } = await api('/api/admin/schools');
+  window._adminSchoolsCache = schools;
   document.getElementById('page-body').innerHTML = `
     <div class="card">
       <div class="card-header">
@@ -548,7 +574,11 @@ async function renderAdminSchools() {
           <tbody>
             ${schools.map(s => `
               <tr>
-                <td><strong>${esc(s.school_code)}</strong><div class="muted">${esc(s.subscription_plan)}</div></td>
+                <td>
+                  <strong>${esc(s.school_code)}</strong>
+                  <div class="muted">${esc(s.subscription_plan)} • <strong>&#8377;${Number(s.effective_price_inr || 0).toLocaleString('en-IN')}</strong>/${esc(s.plan_billing_cycle || 'Yearly')}</div>
+                  ${s.subscription_expires_at ? `<div class="muted">Valid till: ${new Date(s.subscription_expires_at).toLocaleDateString('en-IN')}</div>` : ''}
+                </td>
                 <td><strong>${esc(s.name)}</strong><div class="muted">${esc(s.board)} • ${esc(s.principal_name)}</div></td>
                 <td>${esc(s.city)}<div class="muted">${esc(s.district)}</div></td>
                 <td><code>${esc(s.primary_username || 'N/A')}</code></td>
@@ -556,6 +586,9 @@ async function renderAdminSchools() {
                 <td>${badgeForStatus(s.status)}</td>
                 <td>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button class="btn btn-secondary btn-sm" onclick="openEditSchoolPlanModal(${s.id})">
+                      Plan / Cost
+                    </button>
                     <button class="btn btn-secondary btn-sm" onclick="toggleSchoolStatus(${s.id}, '${s.status}')">
                       ${s.status === 'active' ? 'Suspend' : 'Activate'}
                     </button>
@@ -753,6 +786,120 @@ window.openCreateSchoolModal = function () {
   });
 };
 
+window.openEditPlanModal = function (planId) {
+  const p = (window._adminPlansCache || []).find(x => Number(x.id) === Number(planId));
+  if (!p) return;
+  openModal(`Edit Plan Costing — ${p.plan_name}`, `
+    <form id="edit-plan-form">
+      <div class="form-row">
+        <div class="form-group">
+          <label>Total Plan Cost (&#8377;)</label>
+          <input id="ep-price" type="number" min="0" step="1" required value="${Number(p.price_inr || 0)}" />
+        </div>
+        <div class="form-group">
+          <label>Billing Cycle</label>
+          <select id="ep-cycle">
+            <option value="Yearly" ${p.billing_cycle === 'Yearly' ? 'selected' : ''}>Yearly</option>
+            <option value="Monthly" ${p.billing_cycle === 'Monthly' ? 'selected' : ''}>Monthly</option>
+            <option value="One-Time" ${p.billing_cycle === 'One-Time' ? 'selected' : ''}>One-Time</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>Max Branches / Properties</label><input id="ep-branches" type="number" min="1" required value="${Number(p.max_branches || 1)}" /></div>
+        <div class="form-group"><label>Max Students</label><input id="ep-students" type="number" min="1" required value="${Number(p.max_students || 500)}" /></div>
+      </div>
+      <div class="form-group"><label>Plan Features Description</label><textarea id="ep-desc" rows="3">${esc(p.description || '')}</textarea></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Plan Costing</button>
+      </div>
+    </form>
+  `);
+  document.getElementById('edit-plan-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/api/admin/plans/${planId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          price_inr: Number(document.getElementById('ep-price').value || 0),
+          billing_cycle: document.getElementById('ep-cycle').value,
+          max_branches: Number(document.getElementById('ep-branches').value || 1),
+          max_students: Number(document.getElementById('ep-students').value || 500),
+          description: document.getElementById('ep-desc').value.trim()
+        })
+      });
+      closeModal();
+      toast('Plan pricing updated!');
+      renderAdminOverview();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+};
+
+window.openEditSchoolPlanModal = function (schoolId) {
+  const s = (window._adminSchoolsCache || []).find(x => Number(x.id) === Number(schoolId));
+  if (!s) return;
+  const expVal = s.subscription_expires_at ? String(s.subscription_expires_at).slice(0, 10) : '';
+  openModal(`Plan & Custom Costing — ${s.school_code}`, `
+    <form id="edit-school-plan-form">
+      <div class="form-row">
+        <div class="form-group">
+          <label>Subscription Plan</label>
+          <select id="esp-plan">
+            <option value="Standard" ${s.subscription_plan === 'Standard' ? 'selected' : ''}>Standard</option>
+            <option value="Campus Pro" ${s.subscription_plan === 'Campus Pro' ? 'selected' : ''}>Campus Pro</option>
+            <option value="Enterprise Multi-Campus" ${s.subscription_plan === 'Enterprise Multi-Campus' ? 'selected' : ''}>Enterprise Multi-Campus</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Billing Cycle</label>
+          <select id="esp-cycle">
+            <option value="Yearly" ${(s.billing_cycle || 'Yearly') === 'Yearly' ? 'selected' : ''}>Yearly</option>
+            <option value="Monthly" ${s.billing_cycle === 'Monthly' ? 'selected' : ''}>Monthly</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Custom Agreed Price (&#8377;) (leave blank for plan default)</label>
+          <input id="esp-price" type="number" min="0" step="1" value="${s.custom_price_inr !== null && s.custom_price_inr !== undefined ? Number(s.custom_price_inr) : ''}" placeholder="Default plan price" />
+        </div>
+        <div class="form-group">
+          <label>Valid Until / Expiry Date</label>
+          <input id="esp-exp" type="date" value="${esc(expVal)}" />
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save School Subscription</button>
+      </div>
+    </form>
+  `);
+  document.getElementById('edit-school-plan-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const priceStr = document.getElementById('esp-price').value.trim();
+      const expStr = document.getElementById('esp-exp').value;
+      await api(`/api/admin/schools/${schoolId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          subscription_plan: document.getElementById('esp-plan').value,
+          billing_cycle: document.getElementById('esp-cycle').value,
+          custom_price_inr: priceStr === '' ? null : Number(priceStr),
+          subscription_expires_at: expStr ? new Date(expStr).toISOString() : null
+        })
+      });
+      closeModal();
+      toast('School subscription updated!');
+      renderAdminSchools();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+};
+
 window.toggleSchoolStatus = async function (id, current) {
   const next = current === 'active' ? 'suspended' : 'active';
   try {
@@ -822,16 +969,64 @@ async function renderAdminLogs() {
   mountLiveTop3CornerWidget();
 }
 
+window.openSchoolSubscriptionModal = async function () {
+  const { subscription: sub, plans } = await api('/api/school/subscription');
+  openModal('My School Subscription & Plan Pricing', `
+    <div style="padding:12px 14px;border-radius:10px;background:#f8fafc;border:1px solid #cbd5e1;margin-bottom:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div>
+          <div style="font-size:1.05rem;font-weight:800;">${esc(sub.plan_name)} <span class="badge badge-green">${esc(sub.status)}</span></div>
+          <div class="muted">${esc(sub.school_name)} (${esc(sub.school_code)})</div>
+        </div>
+        <div style="text-align:right;">
+          <div style="font-size:1.2rem;font-weight:800;color:#1d4ed8;">&#8377;${Number(sub.price_inr || 0).toLocaleString('en-IN')} <span style="font-size:0.82rem;font-weight:500;">/ ${esc(sub.billing_cycle)}</span></div>
+          <div class="muted">${sub.expires_at ? `Valid till: ${new Date(sub.expires_at).toLocaleDateString('en-IN')}` : 'Active Plan'}</div>
+        </div>
+      </div>
+      <div class="muted" style="margin-top:8px;">${esc(sub.description || '')}</div>
+    </div>
+    <h4 style="margin:0 0 8px;">All Available edu.just-say.in Plans</h4>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Plan</th><th>Cost (&#8377;)</th><th>Limits</th><th>Features</th></tr></thead>
+        <tbody>
+          ${(plans || []).map(p => `
+            <tr style="${p.plan_name === sub.plan_name ? 'background:rgba(37,99,235,0.06);' : ''}">
+              <td><strong>${esc(p.plan_name)}</strong>${p.plan_name === sub.plan_name ? ' <span class="badge badge-blue">Current</span>' : ''}</td>
+              <td><strong>&#8377;${Number(p.price_inr || 0).toLocaleString('en-IN')}</strong>/${esc(p.billing_cycle)}</td>
+              <td>${esc(p.max_branches)} branch(es), ${esc(p.max_students)} students</td>
+              <td class="muted">${esc(p.description)}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+    <p class="muted" style="margin-top:10px;">To upgrade or customize your school's plan, contact Platform Admin at <strong>anilsharma.kanpur25@gmail.com</strong>.</p>
+    <div class="modal-actions"><button type="button" class="btn btn-primary" onclick="closeModal()">Close</button></div>
+  `);
+};
+
 // ==================== SCHOOL MANAGEMENT VIEWS ====================
 async function renderSchoolDashboard() {
-  const data = await api('/api/school/dashboard');
+  const [data, subRes] = await Promise.all([api('/api/school/dashboard'), api('/api/school/subscription').catch(() => null)]);
   const s = data.school;
   const k = data.kpis;
+  const sub = subRes?.subscription;
   setHeader(s.name, `${s.address || s.city}, ${s.district} • School ID: ${s.school_code}`);
 
   document.getElementById('page-body').innerHTML = `
     <div id="live-flow-slot"></div>
     <div id="live-top3-corner-slot"></div>
+    ${sub ? `
+      <div class="card" style="padding:12px 16px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:linear-gradient(90deg,rgba(37,99,235,0.08),rgba(16,185,129,0.08));">
+        <div>
+          <span class="badge badge-blue">${esc(sub.plan_name)}</span>
+          <strong style="margin-left:8px;">&#8377;${Number(sub.price_inr || 0).toLocaleString('en-IN')} / ${esc(sub.billing_cycle)}</strong>
+          <span class="muted" style="margin-left:8px;">${sub.expires_at ? `Valid till ${new Date(sub.expires_at).toLocaleDateString('en-IN')}` : 'Active Subscription'} • ${esc(sub.description || '')}</span>
+        </div>
+        <button class="btn btn-secondary btn-sm" onclick="openSchoolSubscriptionModal()">View Plan &amp; Pricing</button>
+      </div>
+    ` : ''}
     <div class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">Buildings &amp; Blocks</div>
