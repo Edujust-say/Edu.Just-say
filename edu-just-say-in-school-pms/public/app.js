@@ -182,6 +182,93 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
   }
 });
 
+window.openForgotPasswordModal = function () {
+  const isSchool = state.loginMode !== 'super_admin';
+  openModal('Forgot Password — Reset via Email', `
+    <p class="muted" style="margin-top:0;">Enter your registered email address${isSchool ? ' and School ID' : ''}. We will send a password reset link (valid for 15 minutes).</p>
+    <form id="forgot-pw-form">
+      ${isSchool ? `
+        <div class="form-group">
+          <label>School ID *</label>
+          <input id="fp-school" value="${esc(document.getElementById('login-school-code')?.value || '')}" placeholder="e.g. KAN-GVS-001" required />
+        </div>
+      ` : ''}
+      <div class="form-group">
+        <label>Registered Email Address *</label>
+        <input id="fp-email" type="email" placeholder="e.g. principal@gangavalley.edu.in" required />
+      </div>
+      <div id="fp-msg" class="muted" style="margin-bottom:10px;"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="fp-submit">Send Reset Link</button>
+      </div>
+    </form>
+  `);
+  document.getElementById('forgot-pw-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById('fp-submit');
+    btn.disabled = true;
+    btn.textContent = 'Sending...';
+    try {
+      const res = await api('/api/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: state.loginMode,
+          school_code: isSchool ? document.getElementById('fp-school').value.trim() : '',
+          email: document.getElementById('fp-email').value.trim()
+        })
+      });
+      closeModal();
+      toast(res.message || 'Reset link sent to your email.');
+    } catch (err) {
+      document.getElementById('fp-msg').innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Send Reset Link';
+    }
+  });
+};
+
+window.openResetPasswordModal = function (token) {
+  openModal('Set New Password', `
+    <form id="reset-pw-token-form">
+      <div class="form-group">
+        <label>New Password (min 8 characters) *</label>
+        <input id="rp-new-pw" type="password" minlength="8" required placeholder="Enter new password" />
+      </div>
+      <div class="form-group">
+        <label>Confirm New Password *</label>
+        <input id="rp-confirm-pw" type="password" minlength="8" required placeholder="Re-enter new password" />
+      </div>
+      <div id="rp-msg" class="muted" style="margin-bottom:10px;"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Reset Password</button>
+      </div>
+    </form>
+  `);
+  document.getElementById('reset-pw-token-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const p1 = document.getElementById('rp-new-pw').value;
+    const p2 = document.getElementById('rp-confirm-pw').value;
+    if (p1 !== p2) {
+      document.getElementById('rp-msg').innerHTML = '<span style="color:var(--red);">Passwords do not match.</span>';
+      return;
+    }
+    try {
+      const res = await api('/api/auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify({ token, new_password: p1 })
+      });
+      window.history.replaceState({}, document.title, window.location.pathname);
+      closeModal();
+      toast(res.message || 'Password reset successfully!');
+    } catch (err) {
+      document.getElementById('rp-msg').innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`;
+    }
+  });
+};
+
 window.logout = async function () {
   await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
   state.user = null;
@@ -2234,6 +2321,13 @@ window.openParentResponseModal = function (commId, studentId, currentResp) {
   if (typeof window.checkPublicResultRoute === 'function') {
     const handled = await window.checkPublicResultRoute();
     if (handled) return;
+  }
+  const urlParams = new URLSearchParams(window.location.search);
+  const resetToken = urlParams.get('reset_token');
+  if (resetToken) {
+    setLoginMode('school');
+    openResetPasswordModal(resetToken);
+    return;
   }
   try {
     const data = await api('/api/auth/me');
