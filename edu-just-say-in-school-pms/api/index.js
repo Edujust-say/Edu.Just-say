@@ -75,6 +75,9 @@ function sanitizeUser(u) {
     school_district: u.school_district || null,
     school_board: u.school_board || null,
     subscription_plan: u.subscription_plan || null,
+    subscription_price: u.subscription_price ?? null,
+    subscription_billing_cycle: u.subscription_billing_cycle || 'Yearly',
+    subscription_expires_at: u.subscription_expires_at || null,
     school_wallpaper: u.school_wallpaper || '',
     username: u.username,
     full_name: u.full_name,
@@ -113,6 +116,15 @@ async function currentSessionUser(req, sb) {
     u.school_district = sc.district;
     u.school_board = sc.board;
     u.subscription_plan = sc.subscription_plan;
+    u.subscription_billing_cycle = sc.billing_cycle || 'Yearly';
+    u.subscription_expires_at = sc.subscription_expires_at || null;
+    if (sc.custom_price_inr !== null && sc.custom_price_inr !== undefined && sc.custom_price_inr !== '') {
+      u.subscription_price = Number(sc.custom_price_inr);
+    } else {
+      const { data: planRow } = await sb.from('subscription_plans').select('price_inr, billing_cycle').eq('plan_name', sc.subscription_plan).maybeSingle();
+      u.subscription_price = planRow ? Number(planRow.price_inr) : null;
+      if (planRow && !sc.billing_cycle) u.subscription_billing_cycle = planRow.billing_cycle;
+    }
     u.school_wallpaper = sc.wallpaper_data || '';
   }
   if (u.branch_id) {
@@ -415,9 +427,39 @@ module.exports = async function handler(req, res) {
         });
       }
 
+      if (method === 'GET' && path === '/api/admin/plans') {
+        const { data: plans } = await sb.from('subscription_plans').select('*').order('id');
+        return sendJson(res, 200, { plans: plans || [] });
+      }
+
+      const patchPlan = path.match(/^\/api\/admin\/plans\/(\d+)$/);
+      if (method === 'PATCH' && patchPlan) {
+        const body = await readBody(req);
+        if (!body) return sendJson(res, 400, { error: 'Invalid JSON payload' });
+        const patch = { updated_at: new Date().toISOString() };
+        if (body.price_inr !== undefined) patch.price_inr = Number(body.price_inr) || 0;
+        if (body.billing_cycle) patch.billing_cycle = String(body.billing_cycle);
+        if (body.max_branches !== undefined) patch.max_branches = Math.max(1, Number(body.max_branches) || 1);
+        if (body.max_students !== undefined) patch.max_students = Math.max(1, Number(body.max_students) || 100);
+        if (body.description !== undefined) patch.description = String(body.description || '');
+        const { data: updated, error } = await sb.from('subscription_plans').update(patch).eq('id', Number(patchPlan[1])).select().single();
+        if (error) return sendJson(res, 400, { error: error.message });
+        return sendJson(res, 200, { plan: updated });
+      }
+
       if (method === 'GET' && path === '/api/admin/schools') {
-        const { data: schools } = await sb.from('schools').select('*').order('created_at', { ascending: false });
-        return sendJson(res, 200, { schools: schools || [] });
+        const [{ data: schools }, { data: plans }] = await Promise.all([
+          sb.from('schools').select('*').order('created_at', { ascending: false }),
+          sb.from('subscription_plans').select('*')
+        ]);
+        const planMap = {};
+        (plans || []).forEach(p => { planMap[p.plan_name] = p; });
+        const enriched = (schools || []).map(s => {
+          const p = planMap[s.subscription_plan] || null;
+          const effPrice = (s.custom_price_inr !== null && s.custom_price_inr !== undefined) ? Number(s.custom_price_inr) : (p ? Number(p.price_inr) : 0);
+          return { ...s, effective_price_inr: effPrice, plan_billing_cycle: s.billing_cycle || (p ? p.billing_cycle : 'Yearly') };
+        });
+        return sendJson(res, 200, { schools: enriched });
       }
 
       if (method === 'POST' && path === '/api/admin/schools') {
@@ -464,7 +506,18 @@ module.exports = async function handler(req, res) {
       const patchSch = path.match(/^\/api\/admin\/schools\/(\d+)$/);
       if (method === 'PATCH' && patchSch) {
         const body = await readBody(req);
-        const { data: updated } = await sb.from('schools').update({ status: body.status }).eq('id', Number(patchSch[1])).select().single();
+        const patch = {};
+        if (body.status) patch.status = body.status;
+        if (body.subscription_plan) patch.subscription_plan = String(body.subscription_plan);
+        if (Object.prototype.hasOwnProperty.call(body, 'custom_price_inr')) {
+          patch.custom_price_inr = (body.custom_price_inr === '' || body.custom_price_inr === null) ? null : Number(body.custom_price_inr);
+        }
+        if (body.billing_cycle) patch.billing_cycle = String(body.billing_cycle);
+        if (Object.prototype.hasOwnProperty.call(body, 'subscription_expires_at')) {
+          patch.subscription_expires_at = body.subscription_expires_at || null;
+        }
+        const { data: updated, error } = await sb.from('schools').update(patch).eq('id', Number(patchSch[1])).select().single();
+        if (error) return sendJson(res, 400, { error: error.message });
         return sendJson(res, 200, { school: updated });
       }
 
@@ -528,6 +581,32 @@ module.exports = async function handler(req, res) {
       if (method === 'GET' && path === '/api/school/profile') {
         const { data: school } = await sb.from('schools').select('*').eq('id', sid).single();
         return sendJson(res, 200, { school });
+      }
+      if (method === 'GET' && path === '/api/school/subscription') {
+        const [{ data: school }, { data: plans }] = await Promise.all([
+          sb.from('schools').select('school_code, name, status, subscription_plan, custom_price_inr, billing_cycle, subscription_expires_at').eq('id', sid).single(),
+          sb.from('subscription_plans').select('*').order('id')
+        ]);
+        const activePlan = (plans || []).find(p => p.plan_name === school?.subscription_plan) || null;
+        const effectivePrice = (school?.custom_price_inr !== null && school?.custom_price_inr !== undefined)
+          ? Number(school.custom_price_inr)
+          : (activePlan ? Number(activePlan.price_inr) : 0);
+        return sendJson(res, 200, {
+          subscription: {
+            school_code: school?.school_code,
+            school_name: school?.name,
+            status: school?.status,
+            plan_name: school?.subscription_plan,
+            price_inr: effectivePrice,
+            custom_price_inr: school?.custom_price_inr,
+            billing_cycle: school?.billing_cycle || activePlan?.billing_cycle || 'Yearly',
+            expires_at: school?.subscription_expires_at || null,
+            description: activePlan?.description || '',
+            max_branches: activePlan?.max_branches || 1,
+            max_students: activePlan?.max_students || 500
+          },
+          plans: plans || []
+        });
       }
       if (method === 'PATCH' && path === '/api/school/profile') {
         if (!['school_admin', 'property_head'].includes(user.role)) return sendJson(res, 403, { error: 'Forbidden' });
