@@ -907,3 +907,175 @@ window.openFinalizeBudgetModal = function (ticketId, title, estCost, currentAppr
     } catch (err) { toast(err.message, 'error'); }
   });
 };
+
+// ==================== PRINCIPAL ATTENDANCE & FULL TEACHER REPORTS ====================
+window.renderPrincipalReports = async function (selectedDate = null) {
+  setHeader('Principal Attendance & Teacher Reports', 'Live teacher self-attendance, teacher profiles, performance & class-wise student attendance');
+  const today = selectedDate || new Date().toISOString().slice(0, 10);
+  const data = await api(`/api/school/principal-reports?date=${encodeURIComponent(today)}`);
+  window._lastPrincipalReport = data;
+
+  const teachers = data.teachers || [];
+  const classAtt = data.class_attendance || [];
+
+  const totalPresentTeachers = teachers.filter(t => t.today_status === 'Present').length;
+  const totalStudents = classAtt.reduce((a, c) => a + Number(c.total_students || 0), 0);
+  const totalPresentStudents = classAtt.reduce((a, c) => a + Number(c.present_count || 0), 0);
+  const totalAbsentStudents = classAtt.reduce((a, c) => a + Number(c.absent_count || 0), 0);
+
+  document.getElementById('page-body').innerHTML = `
+    <div id="live-flow-slot"></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px;" class="no-print">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <label style="font-weight:600;font-size:0.9rem;">Report Date:</label>
+        <input type="date" value="${esc(data.date)}" style="width:auto;" onchange="renderPrincipalReports(this.value)" />
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-secondary btn-sm" onclick="exportPrincipalTeachersExcel()">Export Teachers Excel</button>
+        <button class="btn btn-secondary btn-sm" onclick="exportPrincipalClassAttExcel()">Export Class Attendance Excel</button>
+        <button class="btn btn-primary btn-sm" onclick="window.print()">Download PDF Report</button>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Teachers Present (${esc(data.date)})</div>
+        <div class="kpi-value">${esc(totalPresentTeachers)} / ${esc(teachers.length)}</div>
+        <div class="kpi-sub">Self-marked attendance</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Students Present</div>
+        <div class="kpi-value">${esc(totalPresentStudents)} / ${esc(totalStudents)}</div>
+        <div class="kpi-sub">${totalStudents > 0 ? ((totalPresentStudents / totalStudents) * 100).toFixed(1) : 0}% campus attendance</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Students Absent</div>
+        <div class="kpi-value" style="color:var(--red);">${esc(totalAbsentStudents)}</div>
+        <div class="kpi-sub">Across ${esc(classAtt.length)} classes</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3>1. Teacher Profiles, Self-Attendance &amp; Performance Reports (${teachers.length})</h3>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Teacher Profile</th>
+              <th>Role &amp; Assignment</th>
+              <th>Qualification &amp; Contact</th>
+              <th>Today (${esc(data.date)})</th>
+              <th>Attendance Summary</th>
+              <th>Result Score</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${teachers.map(t => `
+              <tr>
+                <td>
+                  <strong>${esc(t.full_name)}</strong>
+                  <div class="muted"><code>${esc(t.username)}</code> • ${t.is_active ? 'Active' : 'Disabled'}</div>
+                </td>
+                <td>
+                  <span class="badge badge-blue">${esc(t.role.replace('_', ' '))}</span>
+                  <div class="muted">${esc(t.assigned_class_label)} ${t.subject_specialty ? `• ${esc(t.subject_specialty)}` : ''}</div>
+                </td>
+                <td>
+                  <div>${esc(t.qualification || '-')} ${t.experience_years ? `(${esc(t.experience_years)} yrs)` : ''}</div>
+                  <div class="muted">${esc(t.phone || '-')} • ${esc(t.email || '')}</div>
+                </td>
+                <td>
+                  ${badgeForStatus(t.today_status === 'Present' ? 'Good' : (t.today_status === 'Not Marked' ? 'Pending' : 'Fair'))}
+                  <div style="font-weight:700;margin-top:2px;">${esc(t.today_status)}</div>
+                  ${t.today_note ? `<div class="muted">${esc(t.today_note)}</div>` : ''}
+                </td>
+                <td>
+                  <div>Present: <strong>${esc(t.present_days)}</strong></div>
+                  <div class="muted">Half: ${esc(t.half_days)} • Leave: ${esc(t.leave_days)}</div>
+                </td>
+                <td>
+                  ${t.performance_score > 0 ? `<strong>${esc(t.performance_score)}%</strong> <span class="badge badge-green">${esc(t.grade)}</span>` : '<span class="muted">-</span>'}
+                </td>
+              </tr>
+            `).join('') || '<tr><td colspan="6" class="muted">No teachers found.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3>2. Class-Wise Student Attendance Report (${esc(data.date)})</h3>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Class / Section</th>
+              <th>Class Teacher</th>
+              <th>Total</th>
+              <th>Present</th>
+              <th>Absent</th>
+              <th>Late</th>
+              <th>Unmarked</th>
+              <th>Attendance %</th>
+              <th>Absentee / Late Details</th>
+              <th class="no-print">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${classAtt.map(c => `
+              <tr>
+                <td><strong>${esc(c.class_name)} - ${esc(c.section)}</strong></td>
+                <td>${esc(c.class_teacher_name)}</td>
+                <td>${esc(c.total_students)}</td>
+                <td><span class="badge badge-green">${esc(c.present_count)}</span></td>
+                <td><span class="badge ${c.absent_count > 0 ? 'badge-red' : 'badge-slate'}">${esc(c.absent_count)}</span></td>
+                <td>${esc(c.late_count)}</td>
+                <td>${esc(c.unmarked_count)}</td>
+                <td><strong>${esc(c.attendance_pct)}%</strong></td>
+                <td>
+                  ${c.absentees.length ? c.absentees.map(a => `
+                    <div style="font-size:0.8rem;margin-bottom:3px;">
+                      <strong>${esc(a.full_name)}</strong> (${esc(a.status)})${a.absent_note ? `: ${esc(a.absent_note)}` : ''}
+                    </div>
+                  `).join('') : '<span class="muted">No absentees</span>'}
+                </td>
+                <td class="no-print">
+                  <button class="btn btn-secondary btn-sm" onclick="renderTeacherAttendance(${c.class_id}, '${esc(data.date)}')">Open</button>
+                </td>
+              </tr>
+            `).join('') || '<tr><td colspan="10" class="muted">No classes found.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  loadLiveFlowBanner();
+};
+
+window.exportPrincipalTeachersExcel = function () {
+  const d = window._lastPrincipalReport;
+  if (!d) return;
+  const rows = (d.teachers || []).map(t => [
+    d.date, t.full_name, t.username, t.role, t.assigned_class_label, t.subject_specialty || '',
+    t.qualification || '', t.phone || '', t.today_status, t.today_note || '',
+    t.present_days, t.half_days, t.leave_days, t.performance_score, t.grade
+  ]);
+  downloadCSV(`principal_teacher_report_${d.date}.csv`,
+    ['Date', 'Teacher Name', 'Username', 'Role', 'Assigned Class', 'Subject', 'Qualification', 'Phone', 'Today Status', 'Note', 'Total Present Days', 'Half Days', 'Leaves', 'Perf Score %', 'Grade'], rows);
+};
+
+window.exportPrincipalClassAttExcel = function () {
+  const d = window._lastPrincipalReport;
+  if (!d) return;
+  const rows = (d.class_attendance || []).map(c => [
+    d.date, `${c.class_name}-${c.section}`, c.class_teacher_name, c.total_students,
+    c.present_count, c.absent_count, c.late_count, c.unmarked_count, `${c.attendance_pct}%`,
+    c.absentees.map(a => `${a.full_name} (${a.status}${a.absent_note ? ': ' + a.absent_note : ''})`).join('; ')
+  ]);
+  downloadCSV(`principal_class_attendance_${d.date}.csv`,
+    ['Date', 'Class', 'Class Teacher', 'Total', 'Present', 'Absent', 'Late', 'Unmarked', 'Attendance %', 'Absentees'], rows);
+};

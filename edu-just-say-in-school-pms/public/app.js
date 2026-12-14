@@ -374,6 +374,7 @@ function enterApp() {
     badges.innerHTML = `<span class="badge badge-blue">School ID: ${esc(u.school_code)}</span><span class="badge badge-green">${esc(u.branch_name || u.school_city)} (${esc(u.school_board)})</span>`;
     const items = [
       { id: 'school_dashboard', label: 'Campus Dashboard' },
+      { id: 'principal_reports', label: 'Attendance & Teacher Reports' },
       { id: 'school_students', label: 'Classes & Students' },
       { id: 'school_timetable', label: 'Timetable (Train Coach)' },
       { id: 'top_performers', label: 'Top Performers & Teachers' },
@@ -416,6 +417,7 @@ async function navigate(tab) {
       case 'admin_schools': return await renderAdminSchools();
       case 'admin_logs': return await renderAdminLogs();
       case 'school_dashboard': return await renderSchoolDashboard();
+      case 'principal_reports': return await renderPrincipalReports();
       case 'teacher_my_class': return await viewClassDetail(state.user.assigned_class_id);
       case 'teacher_attendance': return await renderTeacherAttendance();
       case 'teacher_tickets': return await renderTeacherTickets();
