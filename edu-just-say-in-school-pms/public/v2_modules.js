@@ -1079,3 +1079,201 @@ window.exportPrincipalClassAttExcel = function () {
   downloadCSV(`principal_class_attendance_${d.date}.csv`,
     ['Date', 'Class', 'Class Teacher', 'Total', 'Present', 'Absent', 'Late', 'Unmarked', 'Attendance %', 'Absentees'], rows);
 };
+
+// ==================== NEW ADMISSION & TEACHER PICK STUDENT BY ID ====================
+window.renderAdmissions = async function () {
+  setHeader('New Student Admission', 'Take new admissions, auto-generate individual Student IDs, and manage admission records');
+  const [{ students }, { classes }] = await Promise.all([api('/api/school/students'), api('/api/school/classes')]);
+
+  document.getElementById('page-body').innerHTML = `
+    <div id="live-flow-slot"></div>
+    <div class="card">
+      <div class="card-header">
+        <h3>Take New Admission (Auto-Generates Individual Student ID)</h3>
+      </div>
+      <form id="new-admission-form">
+        <div class="form-row">
+          <div class="form-group">
+            <label>Student Full Name *</label>
+            <input id="na-fname" required placeholder="e.g. Aarohi Tiwari" />
+          </div>
+          <div class="form-group">
+            <label>Individual Student ID (leave blank to auto-generate)</label>
+            <input id="na-adm" placeholder="Auto-generated e.g. GVS-2026-105" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Assign Class (or leave in Admission Pool for Teacher to pick by ID)</label>
+            <select id="na-class">
+              <option value="Admission Pool|A">Admission Pool (Teacher picks by Student ID)</option>
+              ${classes.map(c => `<option value="${esc(c.class_name)}|${esc(c.section)}">${esc(c.class_name)} - Section ${esc(c.section)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Roll Number (optional)</label>
+            <input id="na-roll" placeholder="e.g. 112" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label>Date of Birth</label><input id="na-dob" type="date" /></div>
+          <div class="form-group">
+            <label>Gender &amp; Blood Group</label>
+            <div style="display:flex;gap:8px;">
+              <select id="na-gen"><option>Male</option><option>Female</option><option>Other</option></select>
+              <input id="na-bg" placeholder="Blood (e.g. B+)" style="max-width:130px;" />
+            </div>
+          </div>
+        </div>
+        <div class="form-group"><label>Residential Address</label><input id="na-addr" placeholder="House No, Area, Kanpur / UP" /></div>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+        <div style="font-weight:700;margin-bottom:10px;font-size:0.9rem;">Family &amp; Guardian Details</div>
+        <div class="form-row">
+          <div class="form-group"><label>Father Name *</label><input id="na-fn" required placeholder="Father's full name" /></div>
+          <div class="form-group"><label>Father Phone *</label><input id="na-fp" required placeholder="+91-98390-XXXXX" /></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label>Father Occupation</label><input id="na-fo" placeholder="Occupation" /></div>
+          <div class="form-group"><label>Mother Name</label><input id="na-mn" placeholder="Mother's full name" /></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label>Mother Phone</label><input id="na-mp" placeholder="+91-..." /></div>
+          <div class="form-group"><label>Family Email</label><input id="na-em" type="email" placeholder="parent@email.com" /></div>
+        </div>
+        <button type="submit" class="btn btn-primary" id="na-submit">Complete Admission &amp; Generate Student ID</button>
+      </form>
+      <div id="na-created-banner" class="hidden" style="margin-top:14px;padding:12px 16px;background:var(--emerald-soft);border:1px solid #a7f3d0;border-radius:10px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3>Admissions Register (${students.length})</h3>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Student ID</th><th>Student Name</th><th>Class / Pool</th><th>Father &amp; Phone</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${students.map(s => `
+              <tr>
+                <td><code><strong>${esc(s.admission_no)}</strong></code></td>
+                <td><strong>${esc(s.full_name)}</strong><div class="muted">${esc(s.gender)} • Roll: ${esc(s.roll_number || '-')}</div></td>
+                <td>${s.class_name === 'Admission Pool' ? '<span class="badge badge-amber">Admission Pool</span>' : `<span class="badge badge-blue">${esc(s.class_name)} - ${esc(s.section)}</span>`}</td>
+                <td>${esc(s.father_name || '-')}<div class="muted">${esc(s.father_phone || '')}</div></td>
+                <td>${badgeForStatus(s.status)}</td>
+                <td>
+                  <div style="display:flex;gap:6px;">
+                    <button class="btn btn-primary btn-sm" onclick="viewStudentProfile(${s.id})">View Profile</button>
+                    <button class="btn btn-secondary btn-sm" onclick="openStudentModal(${s.id})">Edit</button>
+                  </div>
+                </td>
+              </tr>
+            `).join('') || '<tr><td colspan="6" class="muted">No admissions yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('new-admission-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById('na-submit');
+    btn.disabled = true;
+    try {
+      const [clsName, secName] = document.getElementById('na-class').value.split('|');
+      const res = await api('/api/school/students', {
+        method: 'POST',
+        body: JSON.stringify({
+          admission_no: document.getElementById('na-adm').value.trim(),
+          full_name: document.getElementById('na-fname').value.trim(),
+          class_name: clsName,
+          section: secName,
+          roll_number: document.getElementById('na-roll').value.trim(),
+          dob: document.getElementById('na-dob').value,
+          gender: document.getElementById('na-gen').value,
+          blood_group: document.getElementById('na-bg').value.trim(),
+          address: document.getElementById('na-addr').value.trim(),
+          father_name: document.getElementById('na-fn').value.trim(),
+          father_phone: document.getElementById('na-fp').value.trim(),
+          father_occupation: document.getElementById('na-fo').value.trim(),
+          mother_name: document.getElementById('na-mn').value.trim(),
+          mother_phone: document.getElementById('na-mp').value.trim(),
+          family_email: document.getElementById('na-em').value.trim(),
+          emergency_contact: document.getElementById('na-fp').value.trim()
+        })
+      });
+      toast(`Admission completed! Student ID: ${res.admission_no}`);
+      await renderAdmissions();
+      const banner = document.getElementById('na-created-banner');
+      if (banner) {
+        banner.classList.remove('hidden');
+        banner.innerHTML = `<strong>Admission Confirmed!</strong> Individual Student ID: <code style="font-size:1rem;">${esc(res.admission_no)}</code> — Teachers can now enter this ID in <strong>+ Pick Student by ID</strong> to pull the full profile into their class.`;
+      }
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  loadLiveFlowBanner();
+};
+
+window.openPickStudentByIdModal = function (classId, cname, sec) {
+  openModal(`Pick Student by ID — ${cname} (${sec})`, `
+    <p class="muted" style="margin-top:0;">Enter the Student ID issued during admission to load the full student &amp; family profile and add them to <strong>${esc(cname)} - ${esc(sec)}</strong>.</p>
+    <div style="display:flex;gap:8px;margin-bottom:14px;">
+      <input id="pick-adm-inp" placeholder="Enter Student ID (e.g. GVS-2026-104)" />
+      <button type="button" class="btn btn-primary" onclick="lookupStudentForClass(${classId}, '${esc(cname)}', '${esc(sec)}')">Fetch Profile</button>
+    </div>
+    <div id="pick-preview"></div>
+  `);
+};
+
+window.lookupStudentForClass = async function (classId, cname, sec) {
+  const adm = document.getElementById('pick-adm-inp').value.trim();
+  const prev = document.getElementById('pick-preview');
+  if (!adm) { toast('Enter a Student ID', 'error'); return; }
+  prev.innerHTML = '<div class="muted">Fetching student profile...</div>';
+  try {
+    const { student: s } = await api(`/api/school/students/lookup?admission_no=${encodeURIComponent(adm)}`);
+    prev.innerHTML = `
+      <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--surface-2);">
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;">
+          ${avatarHTML(s.photo_data, s.full_name)}
+          <div>
+            <strong>${esc(s.full_name)}</strong> (<code>${esc(s.admission_no)}</code>)
+            <div class="muted">Current: ${esc(s.class_name)} - ${esc(s.section)} • ${esc(s.gender)} • DOB: ${esc(s.dob || '-')}</div>
+          </div>
+        </div>
+        <div class="muted" style="margin-bottom:10px;">
+          <strong>Father:</strong> ${esc(s.father_name || '-')} (${esc(s.father_phone || '-')})<br/>
+          <strong>Mother:</strong> ${esc(s.mother_name || '-')} (${esc(s.mother_phone || '-')})<br/>
+          <strong>Address:</strong> ${esc(s.address || '-')}
+        </div>
+        <div class="form-group">
+          <label>Assign Roll Number in ${esc(cname)}-${esc(sec)} (optional)</label>
+          <input id="pick-roll-inp" value="${esc(s.roll_number || '')}" placeholder="e.g. 105" />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+          <button type="button" class="btn btn-primary" onclick="confirmEnrollById(${classId}, '${esc(s.admission_no)}')">Add to ${esc(cname)}-${esc(sec)}</button>
+        </div>
+      </div>
+    `;
+  } catch (err) {
+    prev.innerHTML = `<div class="alert-error">${esc(err.message)}</div>`;
+  }
+};
+
+window.confirmEnrollById = async function (classId, adm) {
+  try {
+    const roll = document.getElementById('pick-roll-inp')?.value.trim() || '';
+    const res = await api(`/api/school/classes/${classId}/enroll-by-id`, {
+      method: 'POST',
+      body: JSON.stringify({ admission_no: adm, roll_number: roll })
+    });
+    closeModal();
+    toast(`Added ${res.student.full_name} (${adm}) to your class`);
+    viewClassDetail(classId);
+  } catch (err) { toast(err.message, 'error'); }
+};

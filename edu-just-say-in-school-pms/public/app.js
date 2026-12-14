@@ -374,6 +374,7 @@ function enterApp() {
     badges.innerHTML = `<span class="badge badge-blue">School ID: ${esc(u.school_code)}</span><span class="badge badge-green">${esc(u.branch_name || u.school_city)} (${esc(u.school_board)})</span>`;
     const items = [
       { id: 'school_dashboard', label: 'Campus Dashboard' },
+      { id: 'school_admissions', label: 'New Admission' },
       { id: 'principal_reports', label: 'Attendance & Teacher Reports' },
       { id: 'school_students', label: 'Classes & Students' },
       { id: 'school_timetable', label: 'Timetable (Train Coach)' },
@@ -417,6 +418,7 @@ async function navigate(tab) {
       case 'admin_schools': return await renderAdminSchools();
       case 'admin_logs': return await renderAdminLogs();
       case 'school_dashboard': return await renderSchoolDashboard();
+      case 'school_admissions': return await renderAdmissions();
       case 'principal_reports': return await renderPrincipalReports();
       case 'teacher_my_class': return await viewClassDetail(state.user.assigned_class_id);
       case 'teacher_attendance': return await renderTeacherAttendance();
@@ -1498,6 +1500,7 @@ window.viewClassDetail = async function (classId) {
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         ${isTeacher ? '' : `<button class="btn btn-secondary" onclick="openClassModal(${c.id}, '${esc(c.class_name)}', '${esc(c.section)}', '${esc(c.class_teacher_name || '')}', '${esc(c.class_teacher_phone || '')}', '${esc(c.class_teacher_email || '')}', '${esc(c.room_number || '')}')">Edit Class Teacher</button>`}
         <button class="btn btn-secondary" onclick="openAssignPaperModal(${c.id}, '${esc(c.class_name)}', '${esc(c.section)}')">+ Assign Paper / Exam</button>
+        <button class="btn btn-secondary" onclick="openPickStudentByIdModal(${c.id}, '${esc(c.class_name)}', '${esc(c.section)}')">+ Pick Student by ID</button>
         <button class="btn btn-secondary" onclick="openStudentModal(null, '${esc(c.class_name)}', '${esc(c.section)}', ${c.id})">+ Add Student to ${esc(c.class_name)}-${esc(c.section)}</button>
         <button class="btn btn-primary" onclick="openBulkNotifyModal(${c.id}, '${esc(c.class_name)}', '${esc(c.section)}', '${esc(c.class_teacher_name || '')}', ${students.length})">1-Click Notify All Parents (${students.length})</button>
       </div>
@@ -1543,7 +1546,10 @@ window.viewClassDetail = async function (classId) {
                 <td>${s.open_items_count > 0 ? `<span class="badge badge-amber">${esc(s.open_items_count)} active</span>` : `<span class="badge badge-slate">${esc(s.total_items_count)} total</span>`}</td>
                 <td>${badgeForStatus(s.status)}</td>
                 <td>
-                  <button class="btn btn-primary btn-sm" onclick="viewStudentProfile(${s.id}, 'All', ${c.id})">View Profile</button>
+                  <div style="display:flex;gap:6px;">
+                    <button class="btn btn-primary btn-sm" onclick="viewStudentProfile(${s.id}, 'All', ${c.id})">View Profile</button>
+                    <button class="btn btn-secondary btn-sm" onclick="openStudentModal(${s.id}, '${esc(c.class_name)}', '${esc(c.section)}', ${c.id})">Edit</button>
+                  </div>
                 </td>
               </tr>
             `).join('') || '<tr><td colspan="8" class="muted">No students in this class yet. Click "+ Add Student" above to enroll students.</td></tr>'}
