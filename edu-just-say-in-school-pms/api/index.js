@@ -654,16 +654,54 @@ module.exports = async function handler(req, res) {
         return sendJson(res, 201, { ok: true, notified_count: rows.length });
       }
 
-      // Students
+      // Students & Admissions
+      if (method === 'GET' && path === '/api/school/students/lookup') {
+        const adm = String(query.admission_no || '').trim().toUpperCase();
+        if (!adm) return sendJson(res, 400, { error: 'Student ID (admission_no) is required.' });
+        const { data: student } = await sb.from('students').select('*').eq('school_id', sid).ilike('admission_no', adm).maybeSingle();
+        if (!student) return sendJson(res, 404, { error: `No student found with Student ID "${adm}".` });
+        return sendJson(res, 200, { student });
+      }
       if (method === 'GET' && path === '/api/school/students') {
-        const { data: students } = await sb.from('students').select('*').eq('school_id', sid).order('class_name').order('full_name');
+        const { data: students } = await sb.from('students').select('*').eq('school_id', sid).order('id', { ascending: false });
         return sendJson(res, 200, { students: students || [] });
       }
       if (method === 'POST' && path === '/api/school/students') {
         const body = await readBody(req);
-        const { error } = await sb.from('students').insert({ ...body, school_id: sid });
+        const fname = String(body.full_name || '').trim();
+        if (!fname) return sendJson(res, 400, { error: 'Student full name is required.' });
+        let adm = String(body.admission_no || '').trim().toUpperCase();
+        if (!adm) {
+          const { count } = await sb.from('students').select('*', { count: 'exact', head: true }).eq('school_id', sid);
+          const prefix = String(user.school_code || 'STU').split('-')[1] || 'STU';
+          adm = `${prefix}-${new Date().getFullYear()}-${String(101 + Number(count || 0))}`;
+        }
+        const { data: created, error } = await sb.from('students').insert({
+          ...body,
+          admission_no: adm,
+          full_name: fname,
+          class_name: body.class_name || 'Admission Pool',
+          section: body.section || 'A',
+          school_id: sid
+        }).select().single();
         if (error) return sendJson(res, 400, { error: error.message });
-        return sendJson(res, 201, { ok: true });
+        return sendJson(res, 201, { ok: true, student: created, admission_no: adm });
+      }
+      const enrollMatch = path.match(/^\/api\/school\/classes\/(\d+)\/enroll-by-id$/);
+      if (method === 'POST' && enrollMatch) {
+        const cid = Number(enrollMatch[1]);
+        if (user.role === 'class_teacher' && Number(user.assigned_class_id) !== cid) return sendJson(res, 403, { error: 'Forbidden' });
+        const { data: cls } = await sb.from('school_classes').select('*').eq('id', cid).eq('school_id', sid).maybeSingle();
+        if (!cls) return sendJson(res, 404, { error: 'Class not found' });
+        const body = await readBody(req);
+        const adm = String(body.admission_no || '').trim().toUpperCase();
+        if (!adm) return sendJson(res, 400, { error: 'Student ID is required.' });
+        const { data: st } = await sb.from('students').select('*').eq('school_id', sid).ilike('admission_no', adm).maybeSingle();
+        if (!st) return sendJson(res, 404, { error: `No student found with Student ID "${adm}".` });
+        const patch = { class_name: cls.class_name, section: cls.section };
+        if (body.roll_number) patch.roll_number = String(body.roll_number).trim();
+        const { data: updated } = await sb.from('students').update(patch).eq('id', st.id).eq('school_id', sid).select().single();
+        return sendJson(res, 200, { ok: true, student: updated });
       }
       const stMatch = path.match(/^\/api\/school\/students\/(\d+)$/);
       if (method === 'GET' && stMatch) {
