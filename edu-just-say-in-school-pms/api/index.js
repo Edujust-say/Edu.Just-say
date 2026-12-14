@@ -251,6 +251,99 @@ module.exports = async function handler(req, res) {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (method === 'POST' && path === '/api/auth/forgot-password') {
+      const body = await readBody(req);
+      if (!body) return sendJson(res, 400, { error: 'Invalid JSON payload' });
+      const mode = String(body.mode || 'school').trim();
+      const email = String(body.email || '').trim().toLowerCase();
+      const schoolCode = String(body.school_code || '').trim().toUpperCase();
+      if (!email) return sendJson(res, 400, { error: 'Registered email address is required.' });
+
+      let user = null;
+      if (mode === 'super_admin') {
+        const { data } = await sb.from('users').select('id, school_id, username, full_name, email, role').is('school_id', null).ilike('email', email).eq('role', 'super_admin').maybeSingle();
+        user = data;
+      } else {
+        if (!schoolCode) return sendJson(res, 400, { error: 'School ID is required.' });
+        const { data: sc } = await sb.from('schools').select('id').ilike('school_code', schoolCode).maybeSingle();
+        if (sc) {
+          const { data } = await sb.from('users').select('id, school_id, username, full_name, email, role').eq('school_id', sc.id).ilike('email', email).maybeSingle();
+          user = data;
+        }
+      }
+
+      if (!user) {
+        return sendJson(res, 200, { ok: true, message: 'If an account with that email exists, a password reset link has been sent.' });
+      }
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+      await sb.from('password_resets').insert({
+        user_id: user.id,
+        token_hash: tokenDigest(rawToken),
+        expires_at: expiresAt
+      });
+
+      const proto = req.headers['x-forwarded-proto'] || 'https';
+      const host = req.headers.host || 'edu-just-say-in-school-pms.vercel.app';
+      const resetUrl = `${proto}://${host}/?reset_token=${rawToken}`;
+
+      const resendKey = process.env.RESEND_API_KEY;
+      if (!resendKey) {
+        return sendJson(res, 503, { error: 'Email delivery is not configured yet. Please add RESEND_API_KEY in Vercel Environment Variables (or ask your admin to reset your password).' });
+      }
+
+      const fromEmail = process.env.RESEND_FROM || 'edu.just-say.in <onboarding@resend.dev>';
+      const mailRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${resendKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          from: fromEmail,
+          to: [user.email],
+          subject: 'Reset Your Password — edu.just-say.in',
+          html: `<p>Hello ${user.full_name},</p><p>Click the link below to reset your password for <strong>edu.just-say.in</strong> (valid for 15 minutes):</p><p><a href="${resetUrl}">${resetUrl}</a></p><p>If you did not request this, you can safely ignore this email.</p>`
+        })
+      });
+      if (!mailRes.ok) {
+        const errTxt = await mailRes.text();
+        return sendJson(res, 502, { error: `Failed to send reset email: ${errTxt}` });
+      }
+
+      await logAudit(sb, user.school_id, user, 'PASSWORD_RESET_EMAIL_SENT', `Sent reset link to ${user.email}`);
+      return sendJson(res, 200, { ok: true, message: 'Password reset link has been sent to your registered email address.' });
+    }
+
+    if (method === 'POST' && path === '/api/auth/reset-password') {
+      const body = await readBody(req);
+      if (!body) return sendJson(res, 400, { error: 'Invalid JSON payload' });
+      const token = String(body.token || '').trim();
+      const newPw = String(body.new_password || '');
+      if (!token || newPw.length < 8) {
+        return sendJson(res, 400, { error: 'Valid reset token and new password (min 8 characters) are required.' });
+      }
+
+      const { data: pr } = await sb
+        .from('password_resets')
+        .select('id, user_id, expires_at, used_at')
+        .eq('token_hash', tokenDigest(token))
+        .is('used_at', null)
+        .gt('expires_at', new Date().toISOString())
+        .maybeSingle();
+      if (!pr) return sendJson(res, 400, { error: 'Reset link is invalid or has expired.' });
+
+      await sb.from('users').update({
+        password_hash: hashPassword(newPw),
+        failed_attempts: 0,
+        locked_until: null
+      }).eq('id', pr.user_id);
+      await sb.from('password_resets').update({ used_at: new Date().toISOString() }).eq('id', pr.id);
+      await logAudit(sb, null, { id: pr.user_id, username: 'user', role: 'reset' }, 'PASSWORD_RESET_COMPLETED', 'Password reset via email token');
+      return sendJson(res, 200, { ok: true, message: 'Password has been reset successfully. You can now sign in.' });
+    }
+
     // ==================== PUBLIC SHARED RESULT LINK ====================
     const pubMatch = path.match(/^\/api\/public\/result\/([a-f0-9]+)$/i);
     if (method === 'GET' && pubMatch) {
