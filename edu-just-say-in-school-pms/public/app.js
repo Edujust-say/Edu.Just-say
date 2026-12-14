@@ -326,11 +326,28 @@ window.openChangePasswordModal = function () {
 };
 
 // ==================== APP NAVIGATION ====================
+window.applySchoolWallpaper = function (dataUrl) {
+  const main = document.querySelector('.main-content');
+  if (!main) return;
+  if (dataUrl && dataUrl.startsWith('data:image/')) {
+    main.style.backgroundImage = `linear-gradient(rgba(244, 246, 251, 0.86), rgba(244, 246, 251, 0.86)), url("${dataUrl}")`;
+    main.style.backgroundSize = 'cover';
+    main.style.backgroundPosition = 'center';
+    main.style.backgroundAttachment = 'fixed';
+  } else {
+    main.style.backgroundImage = '';
+    main.style.backgroundSize = '';
+    main.style.backgroundPosition = '';
+    main.style.backgroundAttachment = '';
+  }
+};
+
 function enterApp() {
   document.getElementById('login-view').classList.add('hidden');
   document.getElementById('app-view').classList.remove('hidden');
 
   const u = state.user;
+  applySchoolWallpaper(u.school_wallpaper || '');
   document.getElementById('user-display-name').textContent = u.full_name;
   document.getElementById('user-display-role').textContent =
     u.role === 'super_admin' ? 'Super Admin • edu.just-say.in' : `${u.role.replace('_', ' ')} • ${u.school_code}`;
@@ -1310,6 +1327,26 @@ async function renderStaffAndProfile() {
           <div class="form-group"><label>Address</label><input id="sp-addr" value="${esc(school.address)}" ${isAdmin ? '' : 'disabled'} /></div>
           ${isAdmin ? '<button type="submit" class="btn btn-primary">Save Profile</button>' : '<div class="muted">Only School Admin can edit profile details.</div>'}
         </form>
+
+        ${isAdmin ? `
+          <hr style="border:none;border-top:1px solid var(--border);margin:18px 0;" />
+          <div>
+            <h4 style="margin:0 0 8px;">School Background Wallpaper</h4>
+            <p class="muted" style="margin-top:0;">Upload your school campus photo to display as the background wallpaper across your school's portal.</p>
+            ${school.wallpaper_data ? `
+              <div style="margin-bottom:10px;border:1px solid var(--border);border-radius:10px;overflow:hidden;max-height:150px;">
+                <img src="${school.wallpaper_data}" alt="School Wallpaper" style="width:100%;height:150px;object-fit:cover;display:block;" />
+              </div>
+            ` : '<div class="muted" style="margin-bottom:10px;">No custom wallpaper set (using default background).</div>'}
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+                Upload School Wallpaper
+                <input type="file" accept="image/*" style="display:none;" onchange="uploadSchoolWallpaper(this)" />
+              </label>
+              ${school.wallpaper_data ? '<button type="button" class="btn btn-danger btn-sm" onclick="removeSchoolWallpaper()">Reset Wallpaper</button>' : ''}
+            </div>
+          </div>
+        ` : ''}
       </div>
 
       <div class="card">
@@ -1357,6 +1394,49 @@ async function renderStaffAndProfile() {
     });
   }
 }
+
+window.uploadSchoolWallpaper = function (inputEl) {
+  const file = inputEl.files && inputEl.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = async () => {
+      const canvas = document.createElement('canvas');
+      const maxDim = 1400;
+      const scale = Math.min(maxDim / img.width, maxDim / img.height, 1);
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+      try {
+        await api('/api/school/profile', {
+          method: 'PATCH',
+          body: JSON.stringify({ wallpaper_data: dataUrl })
+        });
+        state.user.school_wallpaper = dataUrl;
+        applySchoolWallpaper(dataUrl);
+        toast('School background wallpaper updated!');
+        renderStaffAndProfile();
+      } catch (err) { toast(err.message, 'error'); }
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+};
+
+window.removeSchoolWallpaper = async function () {
+  try {
+    await api('/api/school/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ wallpaper_data: '' })
+    });
+    state.user.school_wallpaper = '';
+    applySchoolWallpaper('');
+    toast('Wallpaper reset to default');
+    renderStaffAndProfile();
+  } catch (err) { toast(err.message, 'error'); }
+};
 
 window.openAddStaffModal = async function () {
   const [{ classes }, { branches }] = await Promise.all([api('/api/school/classes'), api('/api/school/branches')]);
