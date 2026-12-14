@@ -1092,8 +1092,9 @@ window.exportPrincipalClassAttExcel = function () {
 
 // ==================== NEW ADMISSION & TEACHER PICK STUDENT BY ID ====================
 window.renderAdmissions = async function () {
-  setHeader('New Student Admission', 'Take new admissions, auto-generate individual Student IDs, and manage admission records');
+  setHeader('New Student Admission', 'Take new admissions, collect admission cash/fees, auto-generate Student IDs & parent receipts');
   const [{ students }, { classes }] = await Promise.all([api('/api/school/students'), api('/api/school/classes')]);
+  window._admissionsCache = students;
 
   document.getElementById('page-body').innerHTML = `
     <div id="live-flow-slot"></div>
@@ -1151,7 +1152,35 @@ window.renderAdmissions = async function () {
           <div class="form-group"><label>Mother Phone</label><input id="na-mp" placeholder="+91-..." /></div>
           <div class="form-group"><label>Family Email</label><input id="na-em" type="email" placeholder="parent@email.com" /></div>
         </div>
-        <button type="submit" class="btn btn-primary" id="na-submit">Complete Admission &amp; Generate Student ID</button>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+        <div style="font-weight:700;margin-bottom:10px;font-size:0.9rem;">Cash &amp; Admission Fee Collection (For Parent Receipt)</div>
+        <div class="form-row">
+          <div class="form-group"><label>Admission Fee (&#8377;)</label><input id="na-adm-fee" type="number" min="0" step="1" value="0" oninput="recalcAdmissionFee()" /></div>
+          <div class="form-group"><label>Tuition / Term Fee (&#8377;)</label><input id="na-tui-fee" type="number" min="0" step="1" value="0" oninput="recalcAdmissionFee()" /></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label>Books / Uniform / Other Charges (&#8377;)</label><input id="na-oth-fee" type="number" min="0" step="1" value="0" oninput="recalcAdmissionFee()" /></div>
+          <div class="form-group"><label>Discount / Concession (&#8377;)</label><input id="na-disc" type="number" min="0" step="1" value="0" oninput="recalcAdmissionFee()" /></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Total Cash / Amount Received (&#8377;) *</label>
+            <input id="na-total-paid" type="number" min="0" step="1" value="0" style="font-weight:700;" />
+          </div>
+          <div class="form-group">
+            <label>Payment Mode</label>
+            <select id="na-pay-mode">
+              <option value="Cash">Cash</option>
+              <option value="UPI">UPI</option>
+              <option value="Card">Card</option>
+              <option value="Bank Transfer">Bank Transfer</option>
+              <option value="Cheque">Cheque</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group"><label>Fee / Receipt Remarks</label><input id="na-fee-notes" placeholder="e.g. Received at admission counter in cash" /></div>
+        <button type="submit" class="btn btn-primary" id="na-submit">Complete Admission &amp; Generate Receipt</button>
       </form>
       <div id="na-created-banner" class="hidden" style="margin-top:14px;padding:12px 16px;background:var(--emerald-soft);border:1px solid #a7f3d0;border-radius:10px;"></div>
     </div>
@@ -1162,7 +1191,7 @@ window.renderAdmissions = async function () {
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Student ID</th><th>Student Name</th><th>Class / Pool</th><th>Father &amp; Phone</th><th>Status</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Student ID</th><th>Student Name</th><th>Class / Pool</th><th>Father &amp; Phone</th><th>Cash / Fee Paid</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody>
             ${students.map(s => `
               <tr>
@@ -1170,15 +1199,20 @@ window.renderAdmissions = async function () {
                 <td><strong>${esc(s.full_name)}</strong><div class="muted">${esc(s.gender)} • Roll: ${esc(s.roll_number || '-')}</div></td>
                 <td>${s.class_name === 'Admission Pool' ? '<span class="badge badge-amber">Admission Pool</span>' : `<span class="badge badge-blue">${esc(s.class_name)} - ${esc(s.section)}</span>`}</td>
                 <td>${esc(s.father_name || '-')}<div class="muted">${esc(s.father_phone || '')}</div></td>
+                <td>
+                  <strong>&#8377;${Number(s.total_paid || 0).toLocaleString('en-IN')}</strong>
+                  <div class="muted">${esc(s.payment_mode || 'Cash')}${s.receipt_no ? ` • ${esc(s.receipt_no)}` : ''}</div>
+                </td>
                 <td>${badgeForStatus(s.status)}</td>
                 <td>
-                  <div style="display:flex;gap:6px;">
-                    <button class="btn btn-primary btn-sm" onclick="viewStudentProfile(${s.id})">View Profile</button>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button class="btn btn-primary btn-sm" onclick="openAdmissionReceipt(${s.id})">Receipt</button>
+                    <button class="btn btn-secondary btn-sm" onclick="viewStudentProfile(${s.id})">Profile</button>
                     <button class="btn btn-secondary btn-sm" onclick="openStudentModal(${s.id})">Edit</button>
                   </div>
                 </td>
               </tr>
-            `).join('') || '<tr><td colspan="6" class="muted">No admissions yet.</td></tr>'}
+            `).join('') || '<tr><td colspan="7" class="muted">No admissions yet.</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -1209,15 +1243,29 @@ window.renderAdmissions = async function () {
           mother_name: document.getElementById('na-mn').value.trim(),
           mother_phone: document.getElementById('na-mp').value.trim(),
           family_email: document.getElementById('na-em').value.trim(),
-          emergency_contact: document.getElementById('na-fp').value.trim()
+          emergency_contact: document.getElementById('na-fp').value.trim(),
+          admission_fee: Number(document.getElementById('na-adm-fee').value || 0),
+          tuition_fee: Number(document.getElementById('na-tui-fee').value || 0),
+          other_fee: Number(document.getElementById('na-oth-fee').value || 0),
+          discount_amount: Number(document.getElementById('na-disc').value || 0),
+          total_paid: Number(document.getElementById('na-total-paid').value || 0),
+          payment_mode: document.getElementById('na-pay-mode').value,
+          fee_notes: document.getElementById('na-fee-notes').value.trim()
         })
       });
-      toast(`Admission completed! Student ID: ${res.admission_no}`);
+      toast(`Admission completed! Student ID: ${res.admission_no} • Receipt: ${res.receipt_no || ''}`);
       await renderAdmissions();
       const banner = document.getElementById('na-created-banner');
       if (banner) {
         banner.classList.remove('hidden');
-        banner.innerHTML = `<strong>Admission Confirmed!</strong> Individual Student ID: <code style="font-size:1rem;">${esc(res.admission_no)}</code> — Teachers can now enter this ID in <strong>+ Pick Student by ID</strong> to pull the full profile into their class.`;
+        banner.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div>
+              <strong>Admission Confirmed!</strong> Student ID: <code style="font-size:1rem;">${esc(res.admission_no)}</code> • Receipt: <code>${esc(res.receipt_no || '')}</code> • Paid: <strong>&#8377;${Number(res.student?.total_paid || 0).toLocaleString('en-IN')}</strong> (${esc(res.student?.payment_mode || 'Cash')})
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" onclick="openAdmissionReceipt(${res.student?.id})">Print / Download Parent Receipt</button>
+          </div>
+        `;
       }
     } catch (err) {
       toast(err.message, 'error');
@@ -1226,6 +1274,107 @@ window.renderAdmissions = async function () {
     }
   });
   loadLiveFlowBanner();
+};
+
+window.recalcAdmissionFee = function () {
+  const adm = Number(document.getElementById('na-adm-fee')?.value || 0);
+  const tui = Number(document.getElementById('na-tui-fee')?.value || 0);
+  const oth = Number(document.getElementById('na-oth-fee')?.value || 0);
+  const disc = Number(document.getElementById('na-disc')?.value || 0);
+  const totalEl = document.getElementById('na-total-paid');
+  if (totalEl) totalEl.value = Math.max(0, adm + tui + oth - disc);
+};
+
+window.openAdmissionReceipt = async function (studentId) {
+  let s = (window._admissionsCache || []).find(x => Number(x.id) === Number(studentId));
+  if (!s) {
+    const { students } = await api('/api/school/students');
+    window._admissionsCache = students;
+    s = students.find(x => Number(x.id) === Number(studentId));
+  }
+  if (!s) return toast('Student record not found', 'error');
+
+  const u = state.user || {};
+  const admFee = Number(s.admission_fee || 0);
+  const tuiFee = Number(s.tuition_fee || 0);
+  const othFee = Number(s.other_fee || 0);
+  const disc = Number(s.discount_amount || 0);
+  const gross = admFee + tuiFee + othFee;
+  const net = Math.max(0, gross - disc);
+  const paid = Number(s.total_paid || 0);
+  const balance = Math.max(0, net - paid);
+  const receiptNo = s.receipt_no || `RCPT-${new Date().getFullYear()}-${String(1000 + Number(s.id))}`;
+  const payDate = s.payment_date || s.created_at || new Date().toISOString();
+  const dateStr = new Date(payDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+
+  openModal(`Parent Admission Receipt — ${receiptNo}`, `
+    <div id="printable-admission-receipt" style="background:#fff;color:#111827;padding:20px;border:1px solid #cbd5e1;border-radius:10px;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #0f172a;padding-bottom:12px;margin-bottom:14px;">
+        <div>
+          <div style="font-size:1.2rem;font-weight:800;color:#0f172a;">${esc(u.school_name || 'edu.just-say.in School')}</div>
+          <div style="font-size:0.82rem;color:#475569;">${esc(u.school_city || '')}${u.school_district ? `, ${esc(u.school_district)}` : ''} • ${esc(u.school_board || '')} • School ID: ${esc(u.school_code || '')}</div>
+        </div>
+        <div style="text-align:right;">
+          <div style="font-size:0.85rem;font-weight:800;color:#1d4ed8;text-transform:uppercase;">Admission Fee Receipt</div>
+          <div style="font-size:0.85rem;"><strong>Receipt #:</strong> ${esc(receiptNo)}</div>
+          <div style="font-size:0.82rem;color:#475569;">Date: ${esc(dateStr)}</div>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px 16px;font-size:0.88rem;margin-bottom:14px;background:#f8fafc;padding:10px 12px;border-radius:8px;">
+        <div><strong>Student Name:</strong> ${esc(s.full_name)}</div>
+        <div><strong>Student ID:</strong> ${esc(s.admission_no)}</div>
+        <div><strong>Father / Guardian:</strong> ${esc(s.father_name || '-')}</div>
+        <div><strong>Parent Phone:</strong> ${esc(s.father_phone || s.guardian_phone || '-')}</div>
+        <div><strong>Class / Pool:</strong> ${esc(s.class_name)}${s.section ? ` - ${esc(s.section)}` : ''}</div>
+        <div><strong>Payment Mode:</strong> ${esc(s.payment_mode || 'Cash')}</div>
+      </div>
+
+      <table style="width:100%;border-collapse:collapse;font-size:0.88rem;margin-bottom:14px;">
+        <thead>
+          <tr style="background:#f1f5f9;">
+            <th style="text-align:left;padding:8px;border:1px solid #cbd5e1;">Fee Particulars</th>
+            <th style="text-align:right;padding:8px;border:1px solid #cbd5e1;">Amount (&#8377;)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td style="padding:8px;border:1px solid #cbd5e1;">Admission Fee</td><td style="text-align:right;padding:8px;border:1px solid #cbd5e1;">&#8377;${admFee.toLocaleString('en-IN')}</td></tr>
+          <tr><td style="padding:8px;border:1px solid #cbd5e1;">Tuition / Term Fee</td><td style="text-align:right;padding:8px;border:1px solid #cbd5e1;">&#8377;${tuiFee.toLocaleString('en-IN')}</td></tr>
+          <tr><td style="padding:8px;border:1px solid #cbd5e1;">Books / Uniform / Other Charges</td><td style="text-align:right;padding:8px;border:1px solid #cbd5e1;">&#8377;${othFee.toLocaleString('en-IN')}</td></tr>
+          ${disc > 0 ? `<tr><td style="padding:8px;border:1px solid #cbd5e1;color:#15803d;">Discount / Concession</td><td style="text-align:right;padding:8px;border:1px solid #cbd5e1;color:#15803d;">- &#8377;${disc.toLocaleString('en-IN')}</td></tr>` : ''}
+          <tr style="background:#ecfdf5;font-weight:800;">
+            <td style="padding:9px;border:1px solid #cbd5e1;">Total Cash / Amount Paid (${esc(s.payment_mode || 'Cash')})</td>
+            <td style="text-align:right;padding:9px;border:1px solid #cbd5e1;">&#8377;${paid.toLocaleString('en-IN')}</td>
+          </tr>
+          ${balance > 0 ? `<tr><td style="padding:8px;border:1px solid #cbd5e1;color:#b45309;">Balance Due</td><td style="text-align:right;padding:8px;border:1px solid #cbd5e1;color:#b45309;">&#8377;${balance.toLocaleString('en-IN')}</td></tr>` : ''}
+        </tbody>
+      </table>
+
+      ${s.fee_notes ? `<div style="font-size:0.82rem;color:#475569;margin-bottom:14px;"><strong>Remarks:</strong> ${esc(s.fee_notes)}</div>` : ''}
+
+      <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:24px;padding-top:10px;border-top:1px dashed #cbd5e1;font-size:0.8rem;color:#475569;">
+        <div>Parent Copy • Generated via edu.just-say.in</div>
+        <div style="text-align:right;">
+          <div style="height:26px;"></div>
+          <div style="border-top:1px solid #475569;padding-top:4px;">Authorized Signatory / Cashier</div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-actions" style="margin-top:14px;">
+      <button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button>
+      <button type="button" class="btn btn-primary" onclick="printAdmissionReceipt('${esc(receiptNo)}')">Print / Save PDF</button>
+    </div>
+  `);
+};
+
+window.printAdmissionReceipt = function (receiptNo) {
+  const el = document.getElementById('printable-admission-receipt');
+  if (!el) return;
+  const w = window.open('', '_blank', 'width=820,height=680');
+  if (!w) return window.print();
+  w.document.write(`<!DOCTYPE html><html><head><title>Admission Receipt ${esc(receiptNo || '')}</title><style>body{font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#111827;}@media print{body{padding:0;}}</style></head><body>${el.outerHTML}<script>window.onload=function(){window.print();};</script></body></html>`);
+  w.document.close();
+};
 };
 
 window.openPickStudentByIdModal = function (classId, cname, sec) {
