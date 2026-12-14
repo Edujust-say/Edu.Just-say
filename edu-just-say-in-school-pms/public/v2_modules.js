@@ -1375,7 +1375,6 @@ window.printAdmissionReceipt = function (receiptNo) {
   w.document.write(`<!DOCTYPE html><html><head><title>Admission Receipt ${esc(receiptNo || '')}</title><style>body{font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#111827;}@media print{body{padding:0;}}</style></head><body>${el.outerHTML}<script>window.onload=function(){window.print();};</script></body></html>`);
   w.document.close();
 };
-};
 
 window.openPickStudentByIdModal = function (classId, cname, sec) {
   openModal(`Pick Student by ID — ${cname} (${sec})`, `
