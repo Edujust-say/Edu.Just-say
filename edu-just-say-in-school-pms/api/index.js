@@ -1,0 +1,766 @@
+const crypto = require('crypto');
+const {
+  getSupabase,
+  hashPassword,
+  verifyPassword,
+  signToken,
+  verifySignedToken,
+  tokenDigest,
+  parseCookies
+} = require('./_db');
+
+const COOKIE_NAME = 'js_school_session';
+const SESSION_TTL_SECONDS = 12 * 3600;
+
+function sendJson(res, status, payload) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.end(JSON.stringify(payload));
+}
+
+function gradeForPct(pct) {
+  if (pct >= 90) return 'A+';
+  if (pct >= 80) return 'A';
+  if (pct >= 70) return 'B+';
+  if (pct >= 60) return 'B';
+  if (pct >= 50) return 'C';
+  if (pct >= 35) return 'D';
+  return 'F';
+}
+
+function computeStudentResults(marks) {
+  const bySem = {};
+  (marks || []).forEach((m) => {
+    const sem = m.semester;
+    if (!bySem[sem]) bySem[sem] = { semester: sem, subjects: [], obtained: 0, max_marks: 0 };
+    bySem[sem].subjects.push(m);
+    bySem[sem].obtained += Number(m.marks_obtained || 0);
+    bySem[sem].max_marks += Number(m.max_marks || 0);
+  });
+  const semesters = Object.values(bySem).map((s) => {
+    const pct = s.max_marks > 0 ? Number(((s.obtained / s.max_marks) * 100).toFixed(2)) : 0;
+    return { ...s, percentage: pct, grade: gradeForPct(pct), result_status: pct >= 35 ? 'PASS' : 'NEEDS IMPROVEMENT' };
+  });
+  const totalObt = semesters.reduce((a, b) => a + b.obtained, 0);
+  const totalMax = semesters.reduce((a, b) => a + b.max_marks, 0);
+  const overallPct = totalMax > 0 ? Number(((totalObt / totalMax) * 100).toFixed(2)) : 0;
+  return {
+    semesters,
+    overall: {
+      obtained: totalObt,
+      max_marks: totalMax,
+      percentage: overallPct,
+      grade: gradeForPct(overallPct),
+      result_status: totalMax > 0 ? (overallPct >= 35 ? 'PASS' : 'NEEDS IMPROVEMENT') : 'PENDING'
+    }
+  };
+}
+
+function sanitizeUser(u) {
+  if (!u) return null;
+  return {
+    id: u.id,
+    school_id: u.school_id,
+    branch_id: u.branch_id,
+    branch_name: u.branch_name || null,
+    branch_code: u.branch_code || null,
+    assigned_class_id: u.assigned_class_id,
+    school_code: u.school_code || null,
+    school_name: u.school_name || null,
+    school_city: u.school_city || null,
+    school_district: u.school_district || null,
+    school_board: u.school_board || null,
+    subscription_plan: u.subscription_plan || null,
+    username: u.username,
+    full_name: u.full_name,
+    email: u.email,
+    phone: u.phone,
+    subject_specialty: u.subject_specialty || '',
+    qualification: u.qualification || '',
+    experience_years: u.experience_years || 0,
+    role: u.role
+  };
+}
+
+async function currentSessionUser(req, sb) {
+  const cookies = parseCookies(req);
+  const rawToken = verifySignedToken(cookies[COOKIE_NAME]);
+  if (!rawToken) return null;
+
+  const digest = tokenDigest(rawToken);
+  const { data: sess } = await sb
+    .from('sessions')
+    .select('id, user_id, expires_at')
+    .eq('token_hash', digest)
+    .gt('expires_at', new Date().toISOString())
+    .maybeSingle();
+  if (!sess) return null;
+
+  const { data: u } = await sb.from('users').select('*').eq('id', sess.user_id).maybeSingle();
+  if (!u || !u.is_active) return null;
+
+  if (u.school_id) {
+    const { data: sc } = await sb.from('schools').select('*').eq('id', u.school_id).maybeSingle();
+    if (!sc || (u.role !== 'super_admin' && sc.status !== 'active')) return null;
+    u.school_code = sc.school_code;
+    u.school_name = sc.name;
+    u.school_city = sc.city;
+    u.school_district = sc.district;
+    u.school_board = sc.board;
+    u.subscription_plan = sc.subscription_plan;
+  }
+  if (u.branch_id) {
+    const { data: br } = await sb.from('school_branches').select('name, branch_code').eq('id', u.branch_id).maybeSingle();
+    if (br) {
+      u.branch_name = br.name;
+      u.branch_code = br.branch_code;
+    }
+  }
+  return u;
+}
+
+async function logAudit(sb, schoolId, user, action, details) {
+  const actor = user ? `${user.username} (${user.role})` : 'system';
+  await sb.from('audit_logs').insert({
+    school_id: schoolId || null,
+    user_id: user ? user.id : null,
+    actor_label: actor,
+    action,
+    details: String(details || '')
+  });
+}
+
+async function readBody(req) {
+  if (req.body && typeof req.body === 'object') return req.body;
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      try { resolve(raw ? JSON.parse(raw) : {}); } catch { resolve(null); }
+    });
+  });
+}
+
+module.exports = async function handler(req, res) {
+  try {
+    const sb = getSupabase();
+    const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const path = urlObj.searchParams.get('__path') || urlObj.pathname;
+    urlObj.searchParams.delete('__path');
+    const query = Object.fromEntries(urlObj.searchParams.entries());
+    const method = req.method.toUpperCase();
+
+    if (method === 'GET' && path === '/api/health') {
+      return sendJson(res, 200, { ok: true, service: 'edu.just-say.in School PMS (Supabase + Vercel)', time: new Date().toISOString() });
+    }
+
+    // ==================== AUTH ====================
+    if (method === 'POST' && path === '/api/auth/login') {
+      const body = await readBody(req);
+      if (!body) return sendJson(res, 400, { error: 'Invalid JSON payload' });
+      const mode = String(body.mode || '').trim();
+      const username = String(body.username || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      const schoolCode = String(body.school_code || '').trim().toUpperCase();
+
+      if (!username || !password) return sendJson(res, 400, { error: 'Username and password are required.' });
+
+      let user = null;
+      if (mode === 'super_admin') {
+        const { data } = await sb.from('users').select('*').is('school_id', null).ilike('username', username).eq('role', 'super_admin').maybeSingle();
+        user = data;
+      } else {
+        if (!schoolCode) return sendJson(res, 400, { error: 'School ID is required for school login.' });
+        const { data: sc } = await sb.from('schools').select('*').ilike('school_code', schoolCode).maybeSingle();
+        if (!sc) return sendJson(res, 401, { error: 'Invalid credentials or School ID.' });
+        const { data: u } = await sb.from('users').select('*').eq('school_id', sc.id).ilike('username', username).maybeSingle();
+        if (u) {
+          user = { ...u, school_code: sc.school_code, school_name: sc.name, school_city: sc.city, school_district: sc.district, school_board: sc.board, school_status: sc.status, subscription_plan: sc.subscription_plan };
+        }
+      }
+
+      if (!user) return sendJson(res, 401, { error: 'Invalid credentials or School ID.' });
+      if (!user.is_active) return sendJson(res, 403, { error: 'This user account is deactivated.' });
+      if (user.role !== 'super_admin' && user.school_status !== 'active') {
+        return sendJson(res, 403, { error: 'This School ID is currently suspended.' });
+      }
+      if (user.locked_until && new Date(user.locked_until) > new Date()) {
+        return sendJson(res, 429, { error: 'Too many failed attempts. Account locked for 5 minutes.' });
+      }
+
+      if (!verifyPassword(password, user.password_hash)) {
+        const attempts = Number(user.failed_attempts || 0) + 1;
+        const patch = attempts >= 5
+          ? { failed_attempts: attempts, locked_until: new Date(Date.now() + 5 * 60000).toISOString() }
+          : { failed_attempts: attempts };
+        await sb.from('users').update(patch).eq('id', user.id);
+        return sendJson(res, attempts >= 5 ? 429 : 401, { error: attempts >= 5 ? 'Account locked for 5 minutes.' : 'Invalid password.' });
+      }
+
+      await sb.from('users').update({ failed_attempts: 0, locked_until: null, last_login_at: new Date().toISOString() }).eq('id', user.id);
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
+      await sb.from('sessions').insert({
+        token_hash: tokenDigest(rawToken),
+        user_id: user.id,
+        ip_address: String(req.headers['x-forwarded-for'] || ''),
+        user_agent: String(req.headers['user-agent'] || '').slice(0, 200),
+        expires_at: expiresAt
+      });
+
+      if (user.branch_id) {
+        const { data: br } = await sb.from('school_branches').select('name, branch_code').eq('id', user.branch_id).maybeSingle();
+        if (br) { user.branch_name = br.name; user.branch_code = br.branch_code; }
+      }
+      await logAudit(sb, user.school_id, user, 'LOGIN_SUCCESS', 'Signed in via Vercel/Supabase');
+      const signed = signToken(rawToken);
+      const isProd = process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
+      res.setHeader('Set-Cookie', `${COOKIE_NAME}=${encodeURIComponent(signed)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_SECONDS}${isProd ? '; Secure' : ''}`);
+      return sendJson(res, 200, { user: sanitizeUser(user) });
+    }
+
+    if (method === 'POST' && path === '/api/auth/logout') {
+      const cookies = parseCookies(req);
+      const rawToken = verifySignedToken(cookies[COOKIE_NAME]);
+      if (rawToken) await sb.from('sessions').delete().eq('token_hash', tokenDigest(rawToken));
+      res.setHeader('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'GET' && path === '/api/auth/me') {
+      const user = await currentSessionUser(req, sb);
+      if (!user) return sendJson(res, 401, { error: 'Not authenticated' });
+      return sendJson(res, 200, { user: sanitizeUser(user) });
+    }
+
+    if (method === 'POST' && path === '/api/auth/change-password') {
+      const user = await currentSessionUser(req, sb);
+      if (!user) return sendJson(res, 401, { error: 'Authentication required' });
+      const body = await readBody(req);
+      if (!body || String(body.new_password || '').length < 8) {
+        return sendJson(res, 400, { error: 'New password must be at least 8 characters.' });
+      }
+      if (!verifyPassword(String(body.current_password || ''), user.password_hash)) {
+        return sendJson(res, 400, { error: 'Current password is incorrect.' });
+      }
+      await sb.from('users').update({ password_hash: hashPassword(String(body.new_password)) }).eq('id', user.id);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ==================== PUBLIC SHARED RESULT LINK ====================
+    const pubMatch = path.match(/^\/api\/public\/result\/([a-f0-9]+)$/i);
+    if (method === 'GET' && pubMatch) {
+      const { data: sr } = await sb.from('shared_results').select('*').eq('share_token', pubMatch[1]).maybeSingle();
+      if (!sr) return sendJson(res, 404, { error: 'Shared result link not found.' });
+      const [{ data: student }, { data: school }, { data: marks }, { data: activities }, { data: feedback }] = await Promise.all([
+        sb.from('students').select('*').eq('id', sr.student_id).maybeSingle(),
+        sb.from('schools').select('school_code, name, city, district, board, address, principal_name').eq('id', sr.school_id).maybeSingle(),
+        sb.from('student_marks').select('*').eq('student_id', sr.student_id).order('semester').order('subject'),
+        sb.from('student_activities').select('*').eq('student_id', sr.student_id).order('id', { ascending: false }),
+        sb.from('student_feedback').select('*').eq('student_id', sr.student_id).order('id', { ascending: false })
+      ]);
+      if (!student) return sendJson(res, 404, { error: 'Student not found.' });
+      return sendJson(res, 200, { school, student, marks: marks || [], activities: activities || [], feedback: feedback || [], results: computeStudentResults(marks) });
+    }
+
+    // ==================== SUPER ADMIN ROUTES ====================
+    if (path.startsWith('/api/admin/')) {
+      const user = await currentSessionUser(req, sb);
+      if (!user) return sendJson(res, 401, { error: 'Authentication required' });
+      if (user.role !== 'super_admin') return sendJson(res, 403, { error: 'Forbidden' });
+
+      if (method === 'GET' && path === '/api/admin/overview') {
+        const [{ data: schools }, { count: bCount }, { count: rCount }, { count: tCount }] = await Promise.all([
+          sb.from('schools').select('district, status'),
+          sb.from('buildings').select('*', { count: 'exact', head: true }),
+          sb.from('rooms').select('*', { count: 'exact', head: true }),
+          sb.from('maintenance_tickets').select('*', { count: 'exact', head: true }).in('status', ['Open', 'In Progress'])
+        ]);
+        const distMap = {};
+        (schools || []).forEach((s) => { distMap[s.district] = (distMap[s.district] || 0) + 1; });
+        return sendJson(res, 200, {
+          total_schools: (schools || []).length,
+          active_schools: (schools || []).filter(s => s.status === 'active').length,
+          total_buildings: bCount || 0,
+          total_rooms: rCount || 0,
+          total_assets: 0,
+          open_tickets: tCount || 0,
+          districts: Object.entries(distMap).map(([district, school_count]) => ({ district, school_count }))
+        });
+      }
+
+      if (method === 'GET' && path === '/api/admin/schools') {
+        const { data: schools } = await sb.from('schools').select('*').order('created_at', { ascending: false });
+        return sendJson(res, 200, { schools: schools || [] });
+      }
+
+      if (method === 'POST' && path === '/api/admin/schools') {
+        const body = await readBody(req);
+        const name = String(body.name || '').trim();
+        const city = String(body.city || '').trim();
+        const adminUsername = String(body.admin_username || '').trim().toLowerCase();
+        const adminPassword = String(body.admin_password || '');
+        if (!name || !city || !adminUsername || adminPassword.length < 6) {
+          return sendJson(res, 400, { error: 'School name, city, admin username, and password (min 6 chars) are required.' });
+        }
+        let schoolCode = String(body.school_code || '').trim().toUpperCase();
+        if (!schoolCode) {
+          schoolCode = `${city.slice(0, 3).toUpperCase()}-SCH-${String(Math.floor(100 + Math.random() * 899))}`;
+        }
+        const { data: created, error } = await sb.from('schools').insert({
+          school_code: schoolCode,
+          name,
+          board: body.board || 'CBSE',
+          city,
+          district: body.district || 'Kanpur Nagar',
+          address: body.address || '',
+          pincode: body.pincode || '',
+          principal_name: body.admin_name || '',
+          contact_phone: body.contact_phone || '',
+          contact_email: body.contact_email || '',
+          subscription_plan: body.subscription_plan || 'Campus Pro'
+        }).select().single();
+        if (error) return sendJson(res, 409, { error: error.message });
+
+        await sb.from('users').insert({
+          school_id: created.id,
+          username: adminUsername,
+          full_name: body.admin_name || `${name} Admin`,
+          email: body.contact_email || '',
+          phone: body.contact_phone || '',
+          role: 'school_admin',
+          password_hash: hashPassword(adminPassword)
+        });
+        await logAudit(sb, created.id, user, 'SCHOOL_CREATED', `Created school ${schoolCode}`);
+        return sendJson(res, 201, { school: created, credentials: { school_code: schoolCode, username: adminUsername } });
+      }
+
+      const patchSch = path.match(/^\/api\/admin\/schools\/(\d+)$/);
+      if (method === 'PATCH' && patchSch) {
+        const body = await readBody(req);
+        const { data: updated } = await sb.from('schools').update({ status: body.status }).eq('id', Number(patchSch[1])).select().single();
+        return sendJson(res, 200, { school: updated });
+      }
+
+      const resetPw = path.match(/^\/api\/admin\/schools\/(\d+)\/reset-password$/);
+      if (method === 'POST' && resetPw) {
+        const body = await readBody(req);
+        const { data: adm } = await sb.from('users').select('id, username').eq('school_id', Number(resetPw[1])).eq('role', 'school_admin').order('id').limit(1).maybeSingle();
+        if (!adm) return sendJson(res, 404, { error: 'School admin not found' });
+        await sb.from('users').update({ password_hash: hashPassword(String(body.new_password || '')), failed_attempts: 0, locked_until: null }).eq('id', adm.id);
+        return sendJson(res, 200, { ok: true, message: `Password reset for ${adm.username}` });
+      }
+
+      if (method === 'GET' && path === '/api/admin/audit-logs') {
+        const { data: logs } = await sb.from('audit_logs').select('*').order('id', { ascending: false }).limit(60);
+        return sendJson(res, 200, { logs: logs || [] });
+      }
+      return sendJson(res, 404, { error: 'Admin endpoint not found' });
+    }
+
+    // ==================== SCHOOL ROUTES ====================
+    if (path.startsWith('/api/school/')) {
+      const user = await currentSessionUser(req, sb);
+      if (!user) return sendJson(res, 401, { error: 'Authentication required' });
+      if (!['school_admin', 'facility_manager', 'class_teacher', 'subject_teacher', 'property_head'].includes(user.role)) {
+        return sendJson(res, 403, { error: 'Forbidden' });
+      }
+      const sid = user.school_id;
+
+      if (method === 'GET' && path === '/api/school/dashboard') {
+        const [{ data: school }, { count: buildings }, { data: rooms }, { data: assets }, { data: tickets }, { count: students }, { count: pendingTasks }] = await Promise.all([
+          sb.from('schools').select('*').eq('id', sid).single(),
+          sb.from('buildings').select('*', { count: 'exact', head: true }).eq('school_id', sid),
+          sb.from('rooms').select('capacity, condition').eq('school_id', sid),
+          sb.from('assets').select('quantity, value_inr').eq('school_id', sid),
+          sb.from('maintenance_tickets').select('*').eq('school_id', sid).order('id', { ascending: false }),
+          sb.from('students').select('*', { count: 'exact', head: true }).eq('school_id', sid).eq('status', 'Active'),
+          sb.from('student_communications').select('*', { count: 'exact', head: true }).eq('school_id', sid).in('status', ['Pending', 'Scheduled', 'In Progress'])
+        ]);
+        const condMap = {};
+        (rooms || []).forEach((r) => { condMap[r.condition] = (condMap[r.condition] || 0) + 1; });
+        const openTickets = (tickets || []).filter(t => ['Open', 'In Progress'].includes(t.status));
+        return sendJson(res, 200, {
+          school,
+          kpis: {
+            buildings: buildings || 0,
+            rooms: (rooms || []).length,
+            total_capacity: (rooms || []).reduce((a, r) => a + Number(r.capacity || 0), 0),
+            assets_qty: (assets || []).reduce((a, x) => a + Number(x.quantity || 0), 0),
+            assets_value_inr: (assets || []).reduce((a, x) => a + Number(x.value_inr || 0), 0),
+            open_tickets: openTickets.length,
+            urgent_tickets: openTickets.filter(t => ['High', 'Urgent'].includes(t.priority)).length,
+            fire_alerts: 0,
+            students: students || 0,
+            pending_student_tasks: pendingTasks || 0
+          },
+          room_conditions: Object.entries(condMap).map(([condition, count]) => ({ condition, count })),
+          recent_tickets: (tickets || []).slice(0, 6)
+        });
+      }
+
+      if (method === 'GET' && path === '/api/school/profile') {
+        const { data: school } = await sb.from('schools').select('*').eq('id', sid).single();
+        return sendJson(res, 200, { school });
+      }
+      if (method === 'PATCH' && path === '/api/school/profile') {
+        if (user.role !== 'school_admin') return sendJson(res, 403, { error: 'Forbidden' });
+        const body = await readBody(req);
+        const { data: school } = await sb.from('schools').update({
+          principal_name: body.principal_name, contact_phone: body.contact_phone,
+          contact_email: body.contact_email, address: body.address, pincode: body.pincode
+        }).eq('id', sid).select().single();
+        return sendJson(res, 200, { school });
+      }
+
+      // Staff
+      if (method === 'GET' && path === '/api/school/staff') {
+        const { data: staff } = await sb.from('users').select('id, username, full_name, email, phone, role, assigned_class_id, branch_id, subject_specialty, qualification, is_active, created_at').eq('school_id', sid).order('id');
+        return sendJson(res, 200, { staff: staff || [] });
+      }
+      if (method === 'POST' && path === '/api/school/staff') {
+        if (!['school_admin', 'property_head'].includes(user.role)) return sendJson(res, 403, { error: 'Forbidden' });
+        const body = await readBody(req);
+        const { error } = await sb.from('users').insert({
+          school_id: sid,
+          branch_id: body.branch_id || user.branch_id || null,
+          assigned_class_id: body.role === 'class_teacher' ? body.assigned_class_id : null,
+          username: String(body.username || '').trim().toLowerCase(),
+          full_name: String(body.full_name || '').trim(),
+          email: body.email || '',
+          phone: body.phone || '',
+          subject_specialty: body.subject_specialty || '',
+          qualification: body.qualification || '',
+          role: body.role || 'facility_manager',
+          password_hash: hashPassword(String(body.password || ''))
+        });
+        if (error) return sendJson(res, 400, { error: error.message });
+        return sendJson(res, 201, { ok: true });
+      }
+
+      // Generic simple CRUD helper for buildings, rooms, assets, vendors, tickets, branches
+      const simpleTables = {
+        '/api/school/buildings': 'buildings',
+        '/api/school/rooms': 'rooms',
+        '/api/school/assets': 'assets',
+        '/api/school/vendors': 'vendors',
+        '/api/school/branches': 'school_branches'
+      };
+      if (simpleTables[path]) {
+        const tbl = simpleTables[path];
+        if (method === 'GET') {
+          const { data } = await sb.from(tbl).select('*').eq('school_id', sid).order('id', { ascending: false });
+          const key = path.split('/').pop();
+          return sendJson(res, 200, { [key]: data || [] });
+        }
+        if (method === 'POST') {
+          const body = await readBody(req);
+          if (tbl === 'school_branches') {
+            const { data: br, error } = await sb.from('school_branches').insert({
+              school_id: sid, branch_code: String(body.branch_code || '').toUpperCase(),
+              name: body.name, city: body.city || 'Kanpur', address: body.address || '',
+              head_lead_name: body.head_lead_name || '', head_lead_phone: body.head_lead_phone || ''
+            }).select().single();
+            if (error) return sendJson(res, 400, { error: error.message });
+            if (body.head_username && String(body.head_password || '').length >= 6) {
+              await sb.from('users').insert({
+                school_id: sid, branch_id: br.id, username: body.head_username.toLowerCase(),
+                full_name: body.head_lead_name || body.name, phone: body.head_lead_phone || '',
+                role: 'property_head', password_hash: hashPassword(body.head_password)
+              });
+            }
+            return sendJson(res, 201, { ok: true });
+          }
+          const { error } = await sb.from(tbl).insert({ ...body, school_id: sid });
+          if (error) return sendJson(res, 400, { error: error.message });
+          return sendJson(res, 201, { ok: true });
+        }
+      }
+
+      // Tickets
+      if (method === 'GET' && path === '/api/school/tickets') {
+        let q = sb.from('maintenance_tickets').select('*').eq('school_id', sid).order('id', { ascending: false });
+        if (['class_teacher', 'subject_teacher'].includes(user.role)) q = q.eq('raised_by_user_id', user.id);
+        const { data: tickets } = await q;
+        return sendJson(res, 200, { tickets: tickets || [] });
+      }
+      if (method === 'POST' && path === '/api/school/tickets') {
+        const body = await readBody(req);
+        const { error } = await sb.from('maintenance_tickets').insert({
+          school_id: sid, building_id: body.building_id || null, room_id: body.room_id || null,
+          vendor_id: body.vendor_id || null, class_id: body.class_id || user.assigned_class_id || null,
+          raised_by_user_id: user.id, title: body.title, category: body.category || 'Classroom Update',
+          priority: body.priority || 'Medium', estimated_cost_inr: Number(body.estimated_cost_inr || 0),
+          budget_status: 'Pending Budget', reported_by: body.reported_by || user.full_name, description: body.description || ''
+        });
+        if (error) return sendJson(res, 400, { error: error.message });
+        return sendJson(res, 201, { ok: true });
+      }
+      const tkMatch = path.match(/^\/api\/school\/tickets\/(\d+)$/);
+      if (method === 'PATCH' && tkMatch) {
+        const body = await readBody(req);
+        await sb.from('maintenance_tickets').update(body).eq('id', Number(tkMatch[1])).eq('school_id', sid);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Classes & Students
+      if (method === 'GET' && path === '/api/school/classes') {
+        let q = sb.from('school_classes').select('*').eq('school_id', sid).order('class_name').order('section');
+        if (user.role === 'class_teacher' && user.assigned_class_id) q = q.eq('id', user.assigned_class_id);
+        const { data: classes } = await q;
+        const { data: students } = await sb.from('students').select('class_name, section').eq('school_id', sid).eq('status', 'Active');
+        const out = (classes || []).map(c => ({
+          ...c,
+          student_count: (students || []).filter(s => s.class_name === c.class_name && s.section === c.section).length
+        }));
+        return sendJson(res, 200, { classes: out });
+      }
+      if (method === 'POST' && path === '/api/school/classes') {
+        const body = await readBody(req);
+        const { error } = await sb.from('school_classes').insert({ ...body, school_id: sid });
+        if (error) return sendJson(res, 400, { error: error.message });
+        return sendJson(res, 201, { ok: true });
+      }
+      const clsMatch = path.match(/^\/api\/school\/classes\/(\d+)$/);
+      if (method === 'GET' && clsMatch) {
+        const cid = Number(clsMatch[1]);
+        if (user.role === 'class_teacher' && Number(user.assigned_class_id) !== cid) return sendJson(res, 403, { error: 'Forbidden' });
+        const { data: cls } = await sb.from('school_classes').select('*').eq('id', cid).eq('school_id', sid).maybeSingle();
+        if (!cls) return sendJson(res, 404, { error: 'Class not found' });
+        const [{ data: students }, { data: papers }] = await Promise.all([
+          sb.from('students').select('*').eq('school_id', sid).eq('class_name', cls.class_name).eq('section', cls.section).order('full_name'),
+          sb.from('class_papers').select('*').eq('school_id', sid).eq('class_id', cid).order('id', { ascending: false })
+        ]);
+        return sendJson(res, 200, { school_class: cls, students: students || [], papers: papers || [] });
+      }
+      if (method === 'PATCH' && clsMatch) {
+        const body = await readBody(req);
+        await sb.from('school_classes').update(body).eq('id', Number(clsMatch[1])).eq('school_id', sid);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // 1-Click Notify Parents
+      const notifyMatch = path.match(/^\/api\/school\/classes\/(\d+)\/notify-parents$/);
+      if (method === 'POST' && notifyMatch) {
+        const cid = Number(notifyMatch[1]);
+        const { data: cls } = await sb.from('school_classes').select('*').eq('id', cid).eq('school_id', sid).single();
+        const body = await readBody(req);
+        const { data: students } = await sb.from('students').select('id').eq('school_id', sid).eq('class_name', cls.class_name).eq('section', cls.section).eq('status', 'Active');
+        if (!students || !students.length) return sendJson(res, 400, { error: 'No active students in this class.' });
+        const rows = students.map(s => ({
+          school_id: sid, student_id: s.id, item_type: body.item_type || 'Notice',
+          title: body.title, description: body.description || '', scheduled_date: body.scheduled_date || '',
+          priority: body.priority || 'Medium', status: body.item_type === 'PTM' ? 'Scheduled' : 'Pending',
+          assigned_by: cls.class_teacher_name || user.full_name
+        }));
+        await sb.from('student_communications').insert(rows);
+        return sendJson(res, 201, { ok: true, notified_count: rows.length });
+      }
+
+      // Students
+      if (method === 'GET' && path === '/api/school/students') {
+        const { data: students } = await sb.from('students').select('*').eq('school_id', sid).order('class_name').order('full_name');
+        return sendJson(res, 200, { students: students || [] });
+      }
+      if (method === 'POST' && path === '/api/school/students') {
+        const body = await readBody(req);
+        const { error } = await sb.from('students').insert({ ...body, school_id: sid });
+        if (error) return sendJson(res, 400, { error: error.message });
+        return sendJson(res, 201, { ok: true });
+      }
+      const stMatch = path.match(/^\/api\/school\/students\/(\d+)$/);
+      if (method === 'GET' && stMatch) {
+        const stId = Number(stMatch[1]);
+        const [{ data: student }, { data: communications }, { data: feedback }, { data: marks }, { data: activities }] = await Promise.all([
+          sb.from('students').select('*').eq('id', stId).eq('school_id', sid).maybeSingle(),
+          sb.from('student_communications').select('*').eq('student_id', stId).order('id', { ascending: false }),
+          sb.from('student_feedback').select('*').eq('student_id', stId).order('id', { ascending: false }),
+          sb.from('student_marks').select('*').eq('student_id', stId).order('semester').order('subject'),
+          sb.from('student_activities').select('*').eq('student_id', stId).order('id', { ascending: false })
+        ]);
+        if (!student) return sendJson(res, 404, { error: 'Student not found' });
+        const results = computeStudentResults(marks);
+        const actPts = (activities || []).reduce((a, x) => a + Number(x.score_points || 0), 0);
+        const perfScore = Number((results.overall.percentage + Math.min(actPts * 0.25, 15)).toFixed(2));
+        return sendJson(res, 200, { student, communications: communications || [], feedback: feedback || [], marks: marks || [], activities: activities || [], results, performance_score: perfScore, activity_points: actPts });
+      }
+      if (method === 'PATCH' && stMatch) {
+        const body = await readBody(req);
+        await sb.from('students').update(body).eq('id', Number(stMatch[1])).eq('school_id', sid);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Papers, Feedback, Marks, Activities, Communications, Share Result
+      const subRes = path.match(/^\/api\/school\/(classes|students)\/(\d+)\/(papers|feedback|marks|activities|communications|share-result)$/);
+      if (method === 'POST' && subRes) {
+        const entityId = Number(subRes[2]);
+        const action = subRes[3];
+        const body = await readBody(req);
+        if (action === 'papers') {
+          await sb.from('class_papers').insert({ ...body, school_id: sid, class_id: entityId, created_by: user.full_name });
+        } else if (action === 'feedback') {
+          await sb.from('student_feedback').insert({ ...body, school_id: sid, student_id: entityId, teacher_name: user.full_name });
+        } else if (action === 'marks') {
+          await sb.from('student_marks').upsert({ ...body, school_id: sid, student_id: entityId, entered_by: user.full_name }, { onConflict: 'school_id,student_id,semester,subject' });
+        } else if (action === 'activities') {
+          await sb.from('student_activities').insert({ ...body, school_id: sid, student_id: entityId, recorded_by: user.full_name });
+        } else if (action === 'communications') {
+          await sb.from('student_communications').insert({ ...body, school_id: sid, student_id: entityId, assigned_by: user.full_name });
+        } else if (action === 'share-result') {
+          const { data: ex } = await sb.from('shared_results').select('share_token').eq('school_id', sid).eq('student_id', entityId).maybeSingle();
+          const token = ex ? ex.share_token : crypto.randomBytes(12).toString('hex');
+          if (!ex) await sb.from('shared_results').insert({ school_id: sid, student_id: entityId, share_token: token, created_by: user.full_name });
+          return sendJson(res, 201, { share_token: token });
+        }
+        return sendJson(res, 201, { ok: true });
+      }
+
+      // Attendance
+      if (path === '/api/school/attendance/teacher') {
+        const attDate = query.date || new Date().toISOString().slice(0, 10);
+        if (method === 'GET') {
+          const { data: today } = await sb.from('teacher_attendance').select('*').eq('school_id', sid).eq('user_id', user.id).eq('att_date', attDate).maybeSingle();
+          return sendJson(res, 200, { today, date: attDate });
+        }
+        if (method === 'POST') {
+          const body = await readBody(req);
+          await sb.from('teacher_attendance').upsert({ school_id: sid, user_id: user.id, att_date: body.att_date || attDate, status: body.status || 'Present', note: body.note || '' }, { onConflict: 'school_id,user_id,att_date' });
+          return sendJson(res, 201, { ok: true });
+        }
+      }
+      const clsAtt = path.match(/^\/api\/school\/classes\/(\d+)\/attendance$/);
+      if (clsAtt) {
+        const cid = Number(clsAtt[1]);
+        const attDate = query.date || new Date().toISOString().slice(0, 10);
+        const { data: cls } = await sb.from('school_classes').select('*').eq('id', cid).eq('school_id', sid).single();
+        if (method === 'GET') {
+          const [{ data: students }, { data: att }] = await Promise.all([
+            sb.from('students').select('*').eq('school_id', sid).eq('class_name', cls.class_name).eq('section', cls.section).eq('status', 'Active'),
+            sb.from('student_attendance').select('*').eq('class_id', cid).eq('att_date', attDate)
+          ]);
+          const attMap = Object.fromEntries((att || []).map(a => [a.student_id, a]));
+          const rows = (students || []).map(s => ({
+            student_id: s.id, admission_no: s.admission_no, full_name: s.full_name, roll_number: s.roll_number, photo_data: s.photo_data,
+            father_phone: s.father_phone, mother_phone: s.mother_phone, emergency_contact: s.emergency_contact,
+            att_status: attMap[s.id]?.status || null, absent_note: attMap[s.id]?.absent_note || ''
+          }));
+          return sendJson(res, 200, { school_class: cls, date: attDate, attendance: rows });
+        }
+        if (method === 'POST') {
+          const body = await readBody(req);
+          const recs = (body.records || []).map(r => ({
+            school_id: sid, class_id: cid, student_id: r.student_id, att_date: body.att_date || attDate,
+            status: r.status || 'Present', absent_note: r.absent_note || '', marked_by: user.full_name
+          }));
+          if (recs.length) await sb.from('student_attendance').upsert(recs, { onConflict: 'school_id,student_id,att_date' });
+          return sendJson(res, 201, { ok: true, saved_count: recs.length });
+        }
+      }
+
+      // Top Performers & Teacher Performance
+      if (method === 'GET' && path === '/api/school/top-performers') {
+        const [{ data: classes }, { data: students }, { data: marks }, { data: acts }] = await Promise.all([
+          sb.from('school_classes').select('*').eq('school_id', sid).order('class_name'),
+          sb.from('students').select('*').eq('school_id', sid).eq('status', 'Active'),
+          sb.from('student_marks').select('student_id, marks_obtained, max_marks').eq('school_id', sid),
+          sb.from('student_activities').select('student_id, score_points').eq('school_id', sid)
+        ]);
+        const out = (classes || []).map(c => {
+          const clsStudents = (students || []).filter(s => s.class_name === c.class_name && s.section === c.section).map(s => {
+            const sm = (marks || []).filter(m => m.student_id === s.id);
+            const obt = sm.reduce((a, b) => a + Number(b.marks_obtained || 0), 0);
+            const max = sm.reduce((a, b) => a + Number(b.max_marks || 0), 0);
+            const acad = max > 0 ? Number(((obt / max) * 100).toFixed(2)) : 0;
+            const apts = (acts || []).filter(a => a.student_id === s.id).reduce((a, b) => a + Number(b.score_points || 0), 0);
+            return { ...s, academic_pct: acad, activity_pts: apts, performance_score: Number((acad + Math.min(apts * 0.25, 15)).toFixed(2)) };
+          }).sort((a, b) => b.performance_score - a.performance_score).slice(0, 3);
+          return { class_id: c.id, class_name: c.class_name, section: c.section, class_teacher_name: c.class_teacher_name, top_students: clsStudents };
+        });
+        return sendJson(res, 200, { classes: out });
+      }
+
+      if (method === 'GET' && path === '/api/school/teacher-performance') {
+        const [{ data: classes }, { data: students }, { data: marks }] = await Promise.all([
+          sb.from('school_classes').select('*').eq('school_id', sid),
+          sb.from('students').select('id, class_name, section').eq('school_id', sid).eq('status', 'Active'),
+          sb.from('student_marks').select('student_id, marks_obtained, max_marks').eq('school_id', sid)
+        ]);
+        const profiles = (classes || []).map(c => {
+          const sts = (students || []).filter(s => s.class_name === c.class_name && s.section === c.section);
+          const pcts = sts.map(s => {
+            const sm = (marks || []).filter(m => m.student_id === s.id);
+            const max = sm.reduce((a, b) => a + Number(b.max_marks || 0), 0);
+            return max > 0 ? (sm.reduce((a, b) => a + Number(b.marks_obtained || 0), 0) / max) * 100 : 0;
+          });
+          const avg = pcts.length ? Number((pcts.reduce((a, b) => a + b, 0) / pcts.length).toFixed(2)) : 0;
+          return { class_id: c.id, class_label: `${c.class_name} - ${c.section}`, teacher_name: c.class_teacher_name || 'Unassigned', student_count: sts.length, avg_academic_pct: avg, total_activity_pts: 0, teacher_score: avg, grade: gradeForPct(avg) };
+        });
+        return sendJson(res, 200, { teacher_profiles: profiles });
+      }
+
+      // Subject Reports
+      if (path === '/api/school/subject-reports') {
+        if (method === 'GET') {
+          const { data } = await sb.from('subject_reports').select('*, school_classes(class_name, section)').eq('school_id', sid).order('id', { ascending: false });
+          const reports = (data || []).map(r => ({ ...r, class_name: r.school_classes?.class_name, section: r.school_classes?.section }));
+          return sendJson(res, 200, { reports });
+        }
+        if (method === 'POST') {
+          const body = await readBody(req);
+          await sb.from('subject_reports').insert({ ...body, school_id: sid, teacher_name: user.full_name });
+          return sendJson(res, 201, { ok: true });
+        }
+      }
+
+      // Timetable
+      if (method === 'GET' && path === '/api/school/timetable') {
+        const [{ data: classes }, { data: periods }] = await Promise.all([
+          sb.from('school_classes').select('*').eq('school_id', sid).order('class_name'),
+          sb.from('class_timetable').select('*').eq('school_id', sid).order('period_number')
+        ]);
+        const coaches = (classes || []).map(c => ({ ...c, periods: (periods || []).filter(p => p.class_id === c.id) }));
+        return sendJson(res, 200, { coaches });
+      }
+      const ttMatch = path.match(/^\/api\/school\/classes\/(\d+)\/timetable$/);
+      if (method === 'POST' && ttMatch) {
+        const body = await readBody(req);
+        await sb.from('class_timetable').upsert({ ...body, school_id: sid, class_id: Number(ttMatch[1]) }, { onConflict: 'school_id,class_id,period_number' });
+        return sendJson(res, 201, { ok: true });
+      }
+
+      // Live Notifications
+      if (path === '/api/school/notifications') {
+        if (method === 'GET') {
+          const { data } = await sb.from('teacher_notifications').select('*').eq('school_id', sid).order('id', { ascending: false }).limit(25);
+          return sendJson(res, 200, { notifications: data || [] });
+        }
+        if (method === 'POST') {
+          const body = await readBody(req);
+          await sb.from('teacher_notifications').insert({ ...body, school_id: sid, sent_by: user.full_name });
+          return sendJson(res, 201, { ok: true });
+        }
+      }
+
+      // Generic DELETE
+      const delMatch = path.match(/^\/api\/school\/(buildings|rooms|assets|vendors|tickets|students|communications|papers|feedback|marks|activities)\/(\d+)$/);
+      if (method === 'DELETE' && delMatch) {
+        const tblMap = {
+          buildings: 'buildings', rooms: 'rooms', assets: 'assets', vendors: 'vendors',
+          tickets: 'maintenance_tickets', students: 'students', communications: 'student_communications',
+          papers: 'class_papers', feedback: 'student_feedback', marks: 'student_marks', activities: 'student_activities'
+        };
+        await sb.from(tblMap[delMatch[1]]).delete().eq('id', Number(delMatch[2])).eq('school_id', sid);
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+
+    return sendJson(res, 404, { error: 'API endpoint not found' });
+  } catch (err) {
+    console.error('[API ERROR]', err);
+    return sendJson(res, 500, { error: err.message || 'Internal server error' });
+  }
+};

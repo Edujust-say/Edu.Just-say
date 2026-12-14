@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>edu.just-say.in MCP App</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      background: var(--color-background-primary, #f8fafc);
+      color: var(--color-text-primary, #0f172a);
+      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--color-border-primary, #e2e8f0);
+      margin-bottom: 12px;
+    }
+    .brand { font-weight: 800; font-size: 15px; }
+    .muted { color: var(--color-text-secondary, #64748b); font-size: 12px; }
+    select, input {
+      padding: 6px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--color-border-primary, #cbd5e1);
+      background: var(--color-background-secondary, #ffffff);
+      color: var(--color-text-primary, #0f172a);
+      font-size: 12px;
+    }
+    .btn {
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--color-border-primary, #cbd5e1);
+      background: var(--color-background-secondary, #ffffff);
+      color: var(--color-text-primary, #0f172a);
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: #2563eb;
+      border-color: #2563eb;
+      color: #ffffff;
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .kpi {
+      background: var(--color-background-secondary, #ffffff);
+      border: 1px solid var(--color-border-primary, #e2e8f0);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .kpi-val { font-size: 18px; font-weight: 800; margin-top: 2px; }
+    .tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+    .tab {
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--color-border-primary, #cbd5e1);
+      background: transparent;
+      color: var(--color-text-secondary, #64748b);
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .tab.active { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .card {
+      background: var(--color-background-secondary, #ffffff);
+      border: 1px solid var(--color-border-primary, #e2e8f0);
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--color-border-primary, #e2e8f0); color: var(--color-text-secondary, #64748b); font-size: 11px; text-transform: uppercase; }
+    td { padding: 8px 6px; border-bottom: 1px solid var(--color-border-primary, #f1f5f9); vertical-align: middle; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: rgba(37, 99, 235, 0.14);
+      color: #2563eb;
+    }
+    .coach-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+    .period-box {
+      border: 1px solid var(--color-border-primary, #e2e8f0);
+      border-radius: 8px;
+      padding: 8px;
+    }
+    @media (max-width: 560px) { .kpis { grid-template-columns: 1fr 1fr; } }
+  </style>
+</head>
+<body>
+  <div id="root"><div class="muted">Connecting to edu.just-say.in...</div></div>
+
+  <script>
+    (function () {
+      let rpcId = 1;
+      const pending = new Map();
+      let state = { data: null, tab: 'students', studentDetail: null };
+
+      function postRpc(msg) {
+        window.parent.postMessage(msg, '*');
+      }
+
+      function request(method, params) {
+        const id = rpcId++;
+        return new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          postRpc({ jsonrpc: '2.0', id, method, params });
+        });
+      }
+
+      function notify(method, params) {
+        postRpc({ jsonrpc: '2.0', method, params: params || {} });
+      }
+
+      function applyTheme(ctx) {
+        if (!ctx) return;
+        if (ctx.theme === 'dark') {
+          document.documentElement.style.colorScheme = 'dark';
+        } else if (ctx.theme === 'light') {
+          document.documentElement.style.colorScheme = 'light';
+        }
+        const vars = ctx.styles && ctx.styles.variables;
+        if (vars) {
+          Object.entries(vars).forEach(([k, v]) => {
+            document.documentElement.style.setProperty(k, v);
+          });
+        }
+      }
+
+      function esc(v) {
+        return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      }
+
+      async function callServer(action, args = {}) {
+        const res = await request('tools/call', {
+          name: 'app_query_school',
+          arguments: { action, ...args }
+        });
+        return res && res.structuredContent ? res.structuredContent : null;
+      }
+
+      window.switchSchool = async function (code) {
+        const next = await callServer('load', { school_code: code });
+        if (next) { state.data = next; state.studentDetail = null; render(); }
+      };
+
+      window.switchClass = async function (cid) {
+        const code = state.data?.school?.school_code;
+        const next = await callServer('load', { school_code: code, class_id: Number(cid) });
+        if (next) { state.data = next; state.studentDetail = null; render(); }
+      };
+
+      window.setTab = function (tab) {
+        state.tab = tab;
+        state.studentDetail = null;
+        render();
+      };
+
+      window.openStudent = async function (stId) {
+        const det = await callServer('student_detail', { student_id: stId });
+        if (det) { state.studentDetail = det; render(); }
+      };
+
+      window.saveAtt = async function (stId) {
+        const row = document.querySelector(`tr[data-st="${stId}"]`);
+        if (!row) return;
+        const status = row.querySelector('.att-sel').value;
+        const note = row.querySelector('.att-note').value;
+        await callServer('mark_attendance', {
+          school_id: state.data.school.id,
+          class_id: state.data.active_class.id,
+          student_id: stId,
+          status,
+          absent_note: note
+        });
+        const btn = row.querySelector('.save-att-btn');
+        if (btn) { btn.textContent = 'Saved'; setTimeout(() => { btn.textContent = 'Save'; }, 1500); }
+      };
+
+      function render() {
+        const root = document.getElementById('root');
+        const d = state.data;
+        if (!d || !d.school) {
+          root.innerHTML = '<div class="muted">No school data loaded.</div>';
+          return;
+        }
+
+        const attMap = {};
+        (d.attendance_today || []).forEach(a => { attMap[a.student_id] = a; });
+
+        let bodyHtml = '';
+        if (state.studentDetail) {
+          const sd = state.studentDetail;
+          const st = sd.student;
+          bodyHtml = `
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <div><strong>${esc(st.full_name)}</strong> (${esc(st.admission_no)})</div>
+                <button class="btn" onclick="state.studentDetail=null;render()">&larr; Back</button>
+              </div>
+              <div class="muted">${esc(st.class_name)}-${esc(st.section)} • Roll #${esc(st.roll_number || '-')}</div>
+              <div style="margin-top:8px;">
+                <strong>Father:</strong> ${esc(st.father_name || '-')} (${esc(st.father_phone || '-')})<br/>
+                <strong>Mother:</strong> ${esc(st.mother_name || '-')} (${esc(st.mother_phone || '-')})
+              </div>
+            </div>
+            <div class="card">
+              <strong>Marks &amp; Results (${(sd.marks || []).length} entries)</strong>
+              <table>
+                <thead><tr><th>Semester</th><th>Subject</th><th>Marks</th></tr></thead>
+                <tbody>
+                  ${(sd.marks || []).map(m => `<tr><td>${esc(m.semester)}</td><td>${esc(m.subject)}</td><td><strong>${esc(m.marks_obtained)} / ${esc(m.max_marks)}</strong></td></tr>`).join('') || '<tr><td colspan="3" class="muted">No marks yet.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+            <div class="card">
+              <strong>Class Teacher Feedback</strong>
+              ${(sd.feedback || []).map(f => `<div style="margin-top:6px;"><span class="badge">${esc(f.semester)}</span> ${esc(f.academic_remark)} <span class="muted">(${esc(f.teacher_name)})</span></div>`).join('') || '<div class="muted" style="margin-top:4px;">No feedback yet.</div>'}
+            </div>
+          `;
+        } else if (state.tab === 'students') {
+          bodyHtml = `
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <strong>Students in ${esc(d.active_class?.class_name || '')} (${esc(d.active_class?.section || '')})</strong>
+                <span class="muted">Teacher: ${esc(d.active_class?.class_teacher_name || 'Unassigned')}</span>
+              </div>
+              <table>
+                <thead><tr><th>Roll</th><th>Student</th><th>Parent &amp; Phone</th><th>Action</th></tr></thead>
+                <tbody>
+                  ${(d.students || []).map(s => `
+                    <tr>
+                      <td><strong>${esc(s.roll_number || '-')}</strong></td>
+                      <td><strong>${esc(s.full_name)}</strong><div class="muted">${esc(s.admission_no)}</div></td>
+                      <td>${esc(s.father_name || '-')}<div class="muted">${esc(s.father_phone || '')}</div></td>
+                      <td><button class="btn btn-primary" onclick="openStudent(${s.id})">Profile</button></td>
+                    </tr>
+                  `).join('') || '<tr><td colspan="4" class="muted">No students in this class.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          `;
+        } else if (state.tab === 'attendance') {
+          bodyHtml = `
+            <div class="card">
+              <div style="margin-bottom:8px;"><strong>Daily Live Attendance (${esc(d.today)})</strong></div>
+              <table>
+                <thead><tr><th>Student</th><th>Status</th><th>Note</th><th>Save</th></tr></thead>
+                <tbody>
+                  ${(d.students || []).map(s => {
+                    const cur = attMap[s.id] || {};
+                    const curSt = cur.status || 'Present';
+                    return `
+                      <tr data-st="${s.id}">
+                        <td><strong>${esc(s.full_name)}</strong><div class="muted">${esc(s.father_phone || '')}</div></td>
+                        <td>
+                          <select class="att-sel">
+                            ${['Present', 'Absent', 'Late'].map(o => `<option ${curSt === o ? 'selected' : ''}>${o}</option>`).join('')}
+                          </select>
+                        </td>
+                        <td><input class="att-note" value="${esc(cur.absent_note || '')}" placeholder="Note..." style="width:110px;" /></td>
+                        <td><button class="btn btn-primary save-att-btn" onclick="saveAtt(${s.id})">Save</button></td>
+                      </tr>
+                    `;
+                  }).join('') || '<tr><td colspan="4" class="muted">No students in this class.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          `;
+        } else if (state.tab === 'timetable') {
+          bodyHtml = `
+            <div class="card">
+              <div style="margin-bottom:8px;"><strong>Coach Timetable — ${esc(d.active_class?.class_name || '')} (${esc(d.active_class?.section || '')})</strong></div>
+              <div class="coach-grid">
+                ${(d.periods || []).map(p => `
+                  <div class="period-box">
+                    <div class="badge">Period ${esc(p.period_number)}</div>
+                    <div style="font-weight:700;margin-top:4px;">${esc(p.subject)}</div>
+                    <div class="muted">${esc(p.teacher_name)}</div>
+                    <div class="muted">${esc(p.time_slot)}</div>
+                  </div>
+                `).join('') || '<div class="muted">No periods scheduled for this class.</div>'}
+              </div>
+            </div>
+          `;
+        }
+
+        root.innerHTML = `
+          <div class="header">
+            <div>
+              <div class="brand">edu.just-say.in — ${esc(d.school.name)}</div>
+              <div class="muted">${esc(d.school.school_code)} • ${esc(d.school.city)}, ${esc(d.school.district)}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <select onchange="switchSchool(this.value)">
+                ${(d.schools || []).map(s => `<option value="${esc(s.school_code)}" ${s.school_code === d.school.school_code ? 'selected' : ''}>${esc(s.school_code)} (${esc(s.city)})</option>`).join('')}
+              </select>
+              <select onchange="switchClass(this.value)">
+                ${(d.classes || []).map(c => `<option value="${c.id}" ${d.active_class && c.id === d.active_class.id ? 'selected' : ''}>${esc(c.class_name)}-${esc(c.section)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+
+          <div class="kpis">
+            <div class="kpi"><div class="muted">Classes</div><div class="kpi-val">${esc(d.kpis.classes)}</div></div>
+            <div class="kpi"><div class="muted">Students</div><div class="kpi-val">${esc(d.kpis.students)}</div></div>
+            <div class="kpi"><div class="muted">Buildings</div><div class="kpi-val">${esc(d.kpis.buildings)}</div></div>
+            <div class="kpi"><div class="muted">Open Tickets</div><div class="kpi-val">${esc(d.kpis.open_tickets)}</div></div>
+          </div>
+
+          <div class="tabs">
+            <button class="tab ${state.tab === 'students' ? 'active' : ''}" onclick="setTab('students')">Class Students</button>
+            <button class="tab ${state.tab === 'attendance' ? 'active' : ''}" onclick="setTab('attendance')">Live Attendance</button>
+            <button class="tab ${state.tab === 'timetable' ? 'active' : ''}" onclick="setTab('timetable')">Coach Timetable</button>
+          </div>
+
+          ${bodyHtml}
+        `;
+        window._state = state;
+      }
+
+      window.addEventListener('message', (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const { resolve, reject } = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) reject(msg.error); else resolve(msg.result);
+          return;
+        }
+        if (msg.method === 'ui/notifications/tool-result') {
+          state.data = msg.params && msg.params.structuredContent ? msg.params.structuredContent : null;
+          render();
+        } else if (msg.method === 'ui/notifications/host-context-changed') {
+          applyTheme(msg.params);
+        }
+      });
+
+      (async function boot() {
+        try {
+          const initRes = await request('ui/initialize', {
+            protocolVersion: '2026-01-26',
+            appInfo: { name: 'edu.just-say.in', version: '1.0.0' },
+            appCapabilities: {}
+          });
+          notify('ui/notifications/initialized', {});
+          if (initRes && initRes.hostContext) applyTheme(initRes.hostContext);
+        } catch (e) {
+          document.getElementById('root').innerHTML = `<div class="muted">Waiting for host...</div>`;
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>

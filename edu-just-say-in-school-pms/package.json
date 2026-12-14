@@ -1,0 +1,9 @@
+{
+  "name": "edu-just-say-in-school-pms",
+  "version": "2.0.0",
+  "private": true,
+  "description": "edu.just-say.in School Property, Multi-Branch & Academic Management System (Vercel + Supabase)",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.0"
+  }
+}

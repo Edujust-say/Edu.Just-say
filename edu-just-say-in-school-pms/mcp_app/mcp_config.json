@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "edu_app": {
+      "command": "ruby",
+      "args": ["/Users/nitinsharma/Downloads/JUST-SAY SCHOOL/mcp_app/server.rb"]
+    }
+  }
+}
