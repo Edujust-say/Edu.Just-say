@@ -105,7 +105,7 @@ function setLoginMode(mode) {
     schoolGroup.classList.add('hidden');
     schoolInput.required = false;
     heading.textContent = 'edu.just-say.in Super Admin';
-    sub.textContent = 'Create School IDs, issue logins, and monitor Kanpur & UP campuses.';
+    sub.textContent = 'Sign in with your Super Admin email or username to manage School IDs and logins.';
   } else {
     schoolGroup.classList.remove('hidden');
     schoolInput.required = true;
@@ -510,9 +510,12 @@ async function renderAdminOverview() {
       </div>
 
       <div class="card">
-        <div class="card-header"><h3>Quick Onboarding</h3></div>
-        <p class="muted">Create a dedicated School ID (e.g., <code>KAN-DPS-003</code>) and School Admin login. Once created, the school management team logs in and manages their own buildings, rooms, assets, vendors, and maintenance.</p>
-        <button class="btn btn-primary" onclick="openCreateSchoolModal()">+ Create New School ID &amp; Login</button>
+        <div class="card-header"><h3>Quick Onboarding &amp; Security</h3></div>
+        <p class="muted">Create a dedicated School ID (e.g., <code>KAN-DPS-003</code>) and School Admin login, or update your Super Admin email &amp; password.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary" onclick="openCreateSchoolModal()">+ Create New School ID &amp; Login</button>
+          <button class="btn btn-secondary" onclick="openAdminSecurityModal()">Account Security (${esc(state.user.email || state.user.username)})</button>
+        </div>
       </div>
     </div>
   `;
@@ -571,6 +574,68 @@ async function renderAdminSchools() {
   loadLiveFlowBanner();
   mountLiveTop3CornerWidget();
 }
+
+window.openAdminSecurityModal = function () {
+  const u = state.user || {};
+  openModal('Super Admin Account Security', `
+    <form id="admin-security-form">
+      <p class="muted" style="margin-bottom:12px;">Update your Super Admin login email, username, or password. Current password is required to save changes.</p>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Login Username</label>
+          <input id="sa-username" required value="${esc(u.username || '')}" />
+        </div>
+        <div class="form-group">
+          <label>Recovery &amp; Login Email</label>
+          <input id="sa-email" type="email" required value="${esc(u.email || '')}" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Full Name</label>
+        <input id="sa-fullname" value="${esc(u.full_name || '')}" />
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Current Password (Required)</label>
+          <input id="sa-current-pw" type="password" required placeholder="Enter current password" />
+        </div>
+        <div class="form-group">
+          <label>New Password (Optional, min 8 chars)</label>
+          <input id="sa-new-pw" type="password" minlength="8" placeholder="Leave blank to keep current" />
+        </div>
+      </div>
+      <div id="sa-err" class="alert alert-error hidden"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Security Settings</button>
+      </div>
+    </form>
+  `);
+  document.getElementById('admin-security-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('sa-err');
+    errEl.classList.add('hidden');
+    try {
+      const res = await api('/api/admin/account', {
+        method: 'PATCH',
+        body: {
+          username: document.getElementById('sa-username').value.trim(),
+          email: document.getElementById('sa-email').value.trim(),
+          full_name: document.getElementById('sa-fullname').value.trim(),
+          current_password: document.getElementById('sa-current-pw').value,
+          new_password: document.getElementById('sa-new-pw').value
+        }
+      });
+      state.user = res.user;
+      closeModal();
+      alert('Super Admin security settings updated!');
+      renderSuperAdminDashboard();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  });
+};
 
 window.openCreateSchoolModal = function () {
   openModal('Create New School ID & Admin Login', `
