@@ -75,6 +75,7 @@ function sanitizeUser(u) {
     school_district: u.school_district || null,
     school_board: u.school_board || null,
     subscription_plan: u.subscription_plan || null,
+    school_wallpaper: u.school_wallpaper || '',
     username: u.username,
     full_name: u.full_name,
     email: u.email,
@@ -112,6 +113,7 @@ async function currentSessionUser(req, sb) {
     u.school_district = sc.district;
     u.school_board = sc.board;
     u.subscription_plan = sc.subscription_plan;
+    u.school_wallpaper = sc.wallpaper_data || '';
   }
   if (u.branch_id) {
     const { data: br } = await sb.from('school_branches').select('name, branch_code').eq('id', u.branch_id).maybeSingle();
@@ -179,7 +181,7 @@ module.exports = async function handler(req, res) {
         if (!sc) return sendJson(res, 401, { error: 'Invalid credentials or School ID.' });
         const { data: u } = await sb.from('users').select('*').eq('school_id', sc.id).ilike('username', username).maybeSingle();
         if (u) {
-          user = { ...u, school_code: sc.school_code, school_name: sc.name, school_city: sc.city, school_district: sc.district, school_board: sc.board, school_status: sc.status, subscription_plan: sc.subscription_plan };
+          user = { ...u, school_code: sc.school_code, school_name: sc.name, school_city: sc.city, school_district: sc.district, school_board: sc.board, school_status: sc.status, subscription_plan: sc.subscription_plan, school_wallpaper: sc.wallpaper_data || '' };
         }
       }
 
@@ -501,12 +503,14 @@ module.exports = async function handler(req, res) {
         return sendJson(res, 200, { school });
       }
       if (method === 'PATCH' && path === '/api/school/profile') {
-        if (user.role !== 'school_admin') return sendJson(res, 403, { error: 'Forbidden' });
+        if (!['school_admin', 'property_head'].includes(user.role)) return sendJson(res, 403, { error: 'Forbidden' });
         const body = await readBody(req);
-        const { data: school } = await sb.from('schools').update({
-          principal_name: body.principal_name, contact_phone: body.contact_phone,
-          contact_email: body.contact_email, address: body.address, pincode: body.pincode
-        }).eq('id', sid).select().single();
+        const patch = {};
+        ['principal_name', 'contact_phone', 'contact_email', 'address', 'pincode', 'wallpaper_data'].forEach((k) => {
+          if (Object.prototype.hasOwnProperty.call(body, k)) patch[k] = body[k];
+        });
+        const { data: school, error } = await sb.from('schools').update(patch).eq('id', sid).select().single();
+        if (error) return sendJson(res, 400, { error: error.message });
         return sendJson(res, 200, { school });
       }
 
