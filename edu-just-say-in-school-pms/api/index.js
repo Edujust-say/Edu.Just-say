@@ -173,7 +173,11 @@ module.exports = async function handler(req, res) {
 
       let user = null;
       if (mode === 'super_admin') {
-        const { data } = await sb.from('users').select('*').is('school_id', null).ilike('username', username).eq('role', 'super_admin').maybeSingle();
+        let { data } = await sb.from('users').select('*').is('school_id', null).ilike('username', username).eq('role', 'super_admin').maybeSingle();
+        if (!data && username.includes('@')) {
+          const resByEmail = await sb.from('users').select('*').is('school_id', null).ilike('email', username).eq('role', 'super_admin').maybeSingle();
+          data = resByEmail.data;
+        }
         user = data;
       } else {
         if (!schoolCode) return sendJson(res, 400, { error: 'School ID is required for school login.' });
@@ -367,6 +371,29 @@ module.exports = async function handler(req, res) {
       const user = await currentSessionUser(req, sb);
       if (!user) return sendJson(res, 401, { error: 'Authentication required' });
       if (user.role !== 'super_admin') return sendJson(res, 403, { error: 'Forbidden' });
+
+      if (method === 'PATCH' && path === '/api/admin/account') {
+        const body = await readBody(req);
+        if (!body) return sendJson(res, 400, { error: 'Invalid JSON payload' });
+        if (!verifyPassword(String(body.current_password || ''), user.password_hash)) {
+          return sendJson(res, 400, { error: 'Current password is required and must match.' });
+        }
+        const nextUsername = String(body.username || user.username).trim().toLowerCase();
+        const nextEmail = String(body.email || user.email || '').trim().toLowerCase();
+        const nextName = String(body.full_name || user.full_name || '').trim();
+        if (!nextUsername || !nextEmail || !nextEmail.includes('@')) {
+          return sendJson(res, 400, { error: 'Valid username and email address are required.' });
+        }
+        const patch = { username: nextUsername, email: nextEmail, full_name: nextName || user.full_name };
+        const newPw = String(body.new_password || '');
+        if (newPw) {
+          if (newPw.length < 8) return sendJson(res, 400, { error: 'New password must be at least 8 characters.' });
+          patch.password_hash = hashPassword(newPw);
+        }
+        const { data: updated, error } = await sb.from('users').update(patch).eq('id', user.id).select().single();
+        if (error) return sendJson(res, 400, { error: error.message });
+        return sendJson(res, 200, { ok: true, user: sanitizeUser(updated) });
+      }
 
       if (method === 'GET' && path === '/api/admin/overview') {
         const [{ data: schools }, { count: bCount }, { count: rCount }, { count: tCount }] = await Promise.all([
