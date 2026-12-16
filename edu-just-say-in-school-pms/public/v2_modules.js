@@ -107,9 +107,9 @@ window.checkPublicResultRoute = async function () {
 // ==================== LIVE FLOW BANNER & NOTIFICATIONS ====================
 window.loadLiveFlowBanner = async function () {
   const existing = document.getElementById('live-flow-slot');
-  if (!existing) return;
+  if (!existing || !state.user || state.user.role === 'super_admin') return;
   try {
-    const { notifications } = await api('/api/school/notifications');
+    const { notifications } = await apiCached('/api/school/notifications', 45000);
     if (notifications && notifications.length) {
       const latest = notifications[0];
       existing.innerHTML = `
@@ -563,9 +563,9 @@ window.renderTopPerformersAndTeacherProfile = async function () {
 let topPerformerTimer = null;
 window.mountLiveTop3CornerWidget = async function () {
   const slot = document.getElementById('live-top3-corner-slot');
-  if (!slot) return;
+  if (!slot || !state.user || state.user.role === 'super_admin') return;
   try {
-    const { classes } = await api('/api/school/top-performers');
+    const { classes } = await apiCached('/api/school/top-performers', 45000);
     const nonEmpty = classes.filter(c => c.top_students && c.top_students.length > 0);
     if (!nonEmpty.length) {
       slot.innerHTML = '';
@@ -1093,7 +1093,7 @@ window.exportPrincipalClassAttExcel = function () {
 // ==================== NEW ADMISSION & TEACHER PICK STUDENT BY ID ====================
 window.renderAdmissions = async function () {
   setHeader('New Student Admission', 'Take new admissions, collect admission cash/fees, auto-generate Student IDs & parent receipts');
-  const [{ students }, { classes }] = await Promise.all([api('/api/school/students'), api('/api/school/classes')]);
+  const [{ students }, { classes }] = await Promise.all([api('/api/school/students?lite=1'), apiCached('/api/school/classes', 45000)]);
   window._admissionsCache = students;
 
   document.getElementById('page-body').innerHTML = `

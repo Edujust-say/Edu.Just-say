@@ -40,7 +40,12 @@ function toast(msg, type = 'success') {
   setTimeout(() => el.remove(), 3500);
 }
 
+const _apiGetCache = new Map();
+const _apiInflight = new Map();
+
 async function api(url, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  if (method !== 'GET') _apiGetCache.clear();
   const res = await fetch(url, {
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
@@ -52,6 +57,22 @@ async function api(url, options = {}) {
   }
   return data;
 }
+
+window.apiCached = function (url, ttlMs = 30000) {
+  const hit = _apiGetCache.get(url);
+  if (hit && Date.now() < hit.exp) return Promise.resolve(hit.data);
+  if (_apiInflight.has(url)) return _apiInflight.get(url);
+  const p = api(url).then((data) => {
+    _apiGetCache.set(url, { data, exp: Date.now() + ttlMs });
+    _apiInflight.delete(url);
+    return data;
+  }).catch((err) => {
+    _apiInflight.delete(url);
+    throw err;
+  });
+  _apiInflight.set(url, p);
+  return p;
+};
 
 function badgeForStatus(status) {
   const map = {
@@ -1008,7 +1029,7 @@ window.openSchoolSubscriptionModal = async function () {
 
 // ==================== SCHOOL MANAGEMENT VIEWS ====================
 async function renderSchoolDashboard() {
-  const [data, subRes] = await Promise.all([api('/api/school/dashboard'), api('/api/school/subscription').catch(() => null)]);
+  const [data, subRes] = await Promise.all([api('/api/school/dashboard'), apiCached('/api/school/subscription', 60000).catch(() => null)]);
   const s = data.school;
   const k = data.kpis;
   const sub = subRes?.subscription;
