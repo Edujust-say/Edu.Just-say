@@ -12,6 +12,45 @@ const {
 const COOKIE_NAME = 'js_school_session';
 const SESSION_TTL_SECONDS = 12 * 3600;
 
+const _memCache = new Map();
+function cacheGet(key) {
+  const entry = _memCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.exp) { _memCache.delete(key); return null; }
+  return entry.val;
+}
+function cacheSet(key, val, ttlMs = 15000) {
+  if (_memCache.size > 200) _memCache.clear();
+  _memCache.set(key, { val, exp: Date.now() + ttlMs });
+}
+function cacheInvalidate(prefix) {
+  for (const k of _memCache.keys()) {
+    if (k.startsWith(prefix)) _memCache.delete(k);
+  }
+}
+
+async function getCachedPlans(sb) {
+  const hit = cacheGet('plans');
+  if (hit) return hit;
+  const { data } = await sb.from('subscription_plans').select('*').order('id');
+  const plans = data || [];
+  cacheSet('plans', plans, 30000);
+  return plans;
+}
+
+async function getCachedSchoolMeta(sb, schoolId) {
+  const key = `school_meta:${schoolId}`;
+  const hit = cacheGet(key);
+  if (hit) return hit;
+  const { data } = await sb
+    .from('schools')
+    .select('id, school_code, name, city, district, board, status, subscription_plan, custom_price_inr, billing_cycle, subscription_expires_at')
+    .eq('id', schoolId)
+    .maybeSingle();
+  if (data) cacheSet(key, data, 15000);
+  return data;
+}
+
 function sendJson(res, status, payload) {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -107,8 +146,12 @@ async function currentSessionUser(req, sb) {
   const { data: u } = await sb.from('users').select('*').eq('id', sess.user_id).maybeSingle();
   if (!u || !u.is_active) return null;
 
+  const [sc, br] = await Promise.all([
+    u.school_id ? getCachedSchoolMeta(sb, u.school_id) : Promise.resolve(null),
+    u.branch_id ? sb.from('school_branches').select('name, branch_code').eq('id', u.branch_id).maybeSingle().then(r => r.data) : Promise.resolve(null)
+  ]);
+
   if (u.school_id) {
-    const { data: sc } = await sb.from('schools').select('*').eq('id', u.school_id).maybeSingle();
     if (!sc || (u.role !== 'super_admin' && sc.status !== 'active')) return null;
     u.school_code = sc.school_code;
     u.school_name = sc.name;
@@ -120,19 +163,12 @@ async function currentSessionUser(req, sb) {
     u.subscription_expires_at = sc.subscription_expires_at || null;
     if (sc.custom_price_inr !== null && sc.custom_price_inr !== undefined && sc.custom_price_inr !== '') {
       u.subscription_price = Number(sc.custom_price_inr);
-    } else {
-      const { data: planRow } = await sb.from('subscription_plans').select('price_inr, billing_cycle').eq('plan_name', sc.subscription_plan).maybeSingle();
-      u.subscription_price = planRow ? Number(planRow.price_inr) : null;
-      if (planRow && !sc.billing_cycle) u.subscription_billing_cycle = planRow.billing_cycle;
     }
-    u.school_wallpaper = sc.wallpaper_data || '';
+    u.school_wallpaper = '';
   }
-  if (u.branch_id) {
-    const { data: br } = await sb.from('school_branches').select('name, branch_code').eq('id', u.branch_id).maybeSingle();
-    if (br) {
-      u.branch_name = br.name;
-      u.branch_code = br.branch_code;
-    }
+  if (br) {
+    u.branch_name = br.name;
+    u.branch_code = br.branch_code;
   }
   return u;
 }
@@ -252,6 +288,20 @@ module.exports = async function handler(req, res) {
     if (method === 'GET' && path === '/api/auth/me') {
       const user = await currentSessionUser(req, sb);
       if (!user) return sendJson(res, 401, { error: 'Not authenticated' });
+      if (user.school_id) {
+        const [{ data: wp }, plans] = await Promise.all([
+          sb.from('schools').select('wallpaper_data').eq('id', user.school_id).maybeSingle(),
+          user.subscription_price == null ? getCachedPlans(sb) : Promise.resolve([])
+        ]);
+        if (wp) user.school_wallpaper = wp.wallpaper_data || '';
+        if (user.subscription_price == null && plans.length) {
+          const planRow = plans.find(p => p.plan_name === user.subscription_plan);
+          if (planRow) {
+            user.subscription_price = Number(planRow.price_inr);
+            if (!user.subscription_billing_cycle) user.subscription_billing_cycle = planRow.billing_cycle;
+          }
+        }
+      }
       return sendJson(res, 200, { user: sanitizeUser(user) });
     }
 
@@ -428,8 +478,8 @@ module.exports = async function handler(req, res) {
       }
 
       if (method === 'GET' && path === '/api/admin/plans') {
-        const { data: plans } = await sb.from('subscription_plans').select('*').order('id');
-        return sendJson(res, 200, { plans: plans || [] });
+        const plans = await getCachedPlans(sb);
+        return sendJson(res, 200, { plans });
       }
 
       const patchPlan = path.match(/^\/api\/admin\/plans\/(\d+)$/);
@@ -444,13 +494,14 @@ module.exports = async function handler(req, res) {
         if (body.description !== undefined) patch.description = String(body.description || '');
         const { data: updated, error } = await sb.from('subscription_plans').update(patch).eq('id', Number(patchPlan[1])).select().single();
         if (error) return sendJson(res, 400, { error: error.message });
+        cacheInvalidate('plans');
         return sendJson(res, 200, { plan: updated });
       }
 
       if (method === 'GET' && path === '/api/admin/schools') {
-        const [{ data: schools }, { data: plans }] = await Promise.all([
-          sb.from('schools').select('*').order('created_at', { ascending: false }),
-          sb.from('subscription_plans').select('*')
+        const [{ data: schools }, plans] = await Promise.all([
+          sb.from('schools').select('id, school_code, name, board, city, district, address, pincode, principal_name, contact_phone, contact_email, status, subscription_plan, custom_price_inr, billing_cycle, subscription_expires_at, created_at').order('created_at', { ascending: false }),
+          getCachedPlans(sb)
         ]);
         const planMap = {};
         (plans || []).forEach(p => { planMap[p.plan_name] = p; });
@@ -518,6 +569,7 @@ module.exports = async function handler(req, res) {
         }
         const { data: updated, error } = await sb.from('schools').update(patch).eq('id', Number(patchSch[1])).select().single();
         if (error) return sendJson(res, 400, { error: error.message });
+        cacheInvalidate(`school_meta:${patchSch[1]}`);
         return sendJson(res, 200, { school: updated });
       }
 
@@ -548,11 +600,11 @@ module.exports = async function handler(req, res) {
 
       if (method === 'GET' && path === '/api/school/dashboard') {
         const [{ data: school }, { count: buildings }, { data: rooms }, { data: assets }, { data: tickets }, { count: students }, { count: pendingTasks }] = await Promise.all([
-          sb.from('schools').select('*').eq('id', sid).single(),
+          sb.from('schools').select('id, school_code, name, board, city, district, address, status, subscription_plan').eq('id', sid).single(),
           sb.from('buildings').select('*', { count: 'exact', head: true }).eq('school_id', sid),
           sb.from('rooms').select('capacity, condition').eq('school_id', sid),
           sb.from('assets').select('quantity, value_inr').eq('school_id', sid),
-          sb.from('maintenance_tickets').select('*').eq('school_id', sid).order('id', { ascending: false }),
+          sb.from('maintenance_tickets').select('id, title, status, priority, category, reported_by, created_at').eq('school_id', sid).order('id', { ascending: false }),
           sb.from('students').select('*', { count: 'exact', head: true }).eq('school_id', sid).eq('status', 'Active'),
           sb.from('student_communications').select('*', { count: 'exact', head: true }).eq('school_id', sid).in('status', ['Pending', 'Scheduled', 'In Progress'])
         ]);
@@ -583,9 +635,9 @@ module.exports = async function handler(req, res) {
         return sendJson(res, 200, { school });
       }
       if (method === 'GET' && path === '/api/school/subscription') {
-        const [{ data: school }, { data: plans }] = await Promise.all([
+        const [{ data: school }, plans] = await Promise.all([
           sb.from('schools').select('school_code, name, status, subscription_plan, custom_price_inr, billing_cycle, subscription_expires_at').eq('id', sid).single(),
-          sb.from('subscription_plans').select('*').order('id')
+          getCachedPlans(sb)
         ]);
         const activePlan = (plans || []).find(p => p.plan_name === school?.subscription_plan) || null;
         const effectivePrice = (school?.custom_price_inr !== null && school?.custom_price_inr !== undefined)
@@ -617,6 +669,7 @@ module.exports = async function handler(req, res) {
         });
         const { data: school, error } = await sb.from('schools').update(patch).eq('id', sid).select().single();
         if (error) return sendJson(res, 400, { error: error.message });
+        cacheInvalidate(`school_meta:${sid}`);
         return sendJson(res, 200, { school });
       }
 
@@ -773,7 +826,10 @@ module.exports = async function handler(req, res) {
         return sendJson(res, 200, { student });
       }
       if (method === 'GET' && path === '/api/school/students') {
-        const { data: students } = await sb.from('students').select('*').eq('school_id', sid).order('id', { ascending: false });
+        const cols = query.lite === '1'
+          ? 'id, school_id, branch_id, admission_no, full_name, class_name, section, roll_number, dob, gender, blood_group, address, father_name, father_phone, father_occupation, mother_name, mother_phone, mother_occupation, guardian_name, guardian_phone, family_email, emergency_contact, admission_fee, tuition_fee, other_fee, discount_amount, total_paid, payment_mode, receipt_no, payment_date, fee_notes, status, created_at'
+          : '*';
+        const { data: students } = await sb.from('students').select(cols).eq('school_id', sid).order('id', { ascending: false });
         return sendJson(res, 200, { students: students || [] });
       }
       if (method === 'POST' && path === '/api/school/students') {
